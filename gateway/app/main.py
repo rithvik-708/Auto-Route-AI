@@ -159,7 +159,7 @@ def create_app(
                 )
 
             registry = ProviderRegistry.from_configs(load_provider_configs(settings.providers_file, settings), factory)
-            thresholds = ThresholdStore(redis, settings.initial_threshold)
+            thresholds = ThresholdStore(redis, settings.initial_threshold, **({"clock": clock} if clock else {}))
             await thresholds.seed()
             clf = classifier or HeuristicComplexityClassifier()
             executor = FallbackExecutor(

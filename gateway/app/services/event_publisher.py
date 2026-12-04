@@ -126,6 +126,7 @@ class EventPublisher:
         self.published = 0
         self.dropped = 0
         self.errors = 0
+        self._writing = 0  # batches taken off the queue by the background task, not yet written
 
     def publish(self, event: EventType, **fields: Any) -> bool:
         if not self.enabled:
@@ -162,7 +163,11 @@ class EventPublisher:
                 await self._task
 
     async def flush(self) -> None:
-        while not self._queue.empty():
+        """Write everything published so far, including a batch the background task is writing."""
+        while not self._queue.empty() or self._writing:
+            if self._queue.empty():
+                await asyncio.sleep(0.005)
+                continue
             await self._write(self._drain(500))
 
     def _drain(self, limit: int) -> list[str]:
@@ -182,7 +187,11 @@ class EventPublisher:
                 first = await asyncio.wait_for(self._queue.get(), timeout=0.25)
             except TimeoutError:
                 continue
-            await self._write([first, *self._drain(199)])
+            self._writing += 1
+            try:
+                await self._write([first, *self._drain(199)])
+            finally:
+                self._writing -= 1
 
     async def _write(self, batch: list[str]) -> None:
         if not batch:

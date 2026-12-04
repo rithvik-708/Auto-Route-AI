@@ -158,7 +158,9 @@ class ThresholdController:
 
     async def state(self) -> ControllerState:
         meta = await self._store.meta()
-        last = meta.get("last_adjustment_at")
+        # Cooldown counts from the last *adaptive* change only: a manual override already resets the
+        # evaluation window when adaptive mode resumes, so it must not also start a cooldown.
+        last = meta.get("last_adaptive_adjustment_at")
         marker = meta.get("eval_marker")
         return ControllerState(
             threshold=await self._store.get(),
@@ -202,6 +204,7 @@ class ThresholdController:
                 "evaluation_count": stats.count,
                 "last_adjustment_reason": decision.reason,
                 "last_adjustment_at": now,
+                "last_adaptive_adjustment_at": now,
                 "eval_marker": stats.last_eval_id or state.eval_marker,
                 "controller_version": self.version,
             },

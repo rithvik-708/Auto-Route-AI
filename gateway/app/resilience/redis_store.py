@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from enum import StrEnum
 
 from redis.asyncio import Redis
@@ -59,8 +60,9 @@ class ThresholdStore:
     reads the current value, so changes take effect on the next request across all instances.
     """
 
-    def __init__(self, redis: Redis, default: float) -> None:
+    def __init__(self, redis: Redis, default: float, *, clock: Callable[[], float] = time.time) -> None:
         self._redis = redis
+        self._clock = clock
         self.default = default
         self._cas = redis.register_script(_COMPARE_AND_SET)
 
@@ -68,7 +70,7 @@ class ThresholdStore:
         """Initialise the threshold only if absent (never clobbers a tuned value)."""
         created = await self._redis.set(THRESHOLD_KEY, repr(self.default), nx=True)
         if created:
-            await self._redis.hset(THRESHOLD_META_KEY, mapping={"updated_at": time.time(), "source": "default"})
+            await self._redis.hset(THRESHOLD_META_KEY, mapping={"updated_at": self._clock(), "source": "default"})
         return bool(created)
 
     async def get(self) -> float:
@@ -90,7 +92,7 @@ class ThresholdStore:
             raise ValueError("threshold must be within [0, 1]")
         pipe = self._redis.pipeline(transaction=True)
         pipe.set(THRESHOLD_KEY, repr(value))
-        pipe.hset(THRESHOLD_META_KEY, mapping={"updated_at": time.time(), "source": source})
+        pipe.hset(THRESHOLD_META_KEY, mapping={"updated_at": self._clock(), "source": source})
         await pipe.execute()
         logger.info("threshold_updated", extra={"threshold": value, "source": source})
         return value
@@ -107,7 +109,7 @@ class ThresholdStore:
         """Pin the threshold and switch to manual mode atomically. Returns the previous value."""
         if not 0.0 <= value <= 1.0:
             raise ValueError("threshold must be within [0, 1]")
-        now = time.time()
+        now = self._clock()
         pipe = self._redis.pipeline(transaction=True)
         pipe.get(THRESHOLD_KEY)
         pipe.set(THRESHOLD_KEY, repr(value))
@@ -133,7 +135,7 @@ class ThresholdStore:
         gathered under the manual threshold do not trigger an immediate adjustment."""
         pipe = self._redis.pipeline(transaction=True)
         pipe.set(MODE_KEY, RoutingMode.ADAPTIVE.value)
-        pipe.hset(THRESHOLD_META_KEY, mapping={"eval_marker": eval_marker, "mode_changed_at": time.time()})
+        pipe.hset(THRESHOLD_META_KEY, mapping={"eval_marker": eval_marker, "mode_changed_at": self._clock()})
         await pipe.execute()
         logger.info("routing_adaptive_mode_resumed", extra={"eval_marker": eval_marker})
 
@@ -156,6 +158,6 @@ class ThresholdStore:
             mapping={
                 "observed_average": "" if average is None else repr(round(average, 4)),
                 "observed_count": count,
-                "observed_at": time.time(),
+                "observed_at": self._clock(),
             },
         )

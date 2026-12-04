@@ -49,6 +49,9 @@ async def analytics(engine: AsyncEngine) -> AnalyticsService:
 
 
 async def insert_rows(engine: AsyncEngine, rows: list[dict[str, object]]) -> None:
+    # executemany takes its column list from the first row, so give every row the same keys.
+    keys = {k for r in rows for k in r}
+    rows = [{k: r.get(k) for k in keys} for r in rows]
     async with engine.begin() as conn:
         await conn.execute(insert(InferenceRequest), rows)
 

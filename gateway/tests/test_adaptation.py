@@ -94,10 +94,10 @@ async def seed(repo: MemoryEvaluationRepository, scores: list[int], **kw: object
 
 @pytest.fixture
 async def setup(redis: Redis) -> tuple[ThresholdController, ThresholdStore, MemoryEvaluationRepository, FakeClock]:
-    store = ThresholdStore(redis, 0.55)
+    clock = FakeClock(NOW)
+    store = ThresholdStore(redis, 0.55, clock=clock)
     await store.seed()
     repo = MemoryEvaluationRepository()
-    clock = FakeClock(NOW)
     ctl = ThresholdController(
         redis=redis, store=store, repository=repo, config=CFG, tiers=frozenset({"fast"}), clock=clock
     )

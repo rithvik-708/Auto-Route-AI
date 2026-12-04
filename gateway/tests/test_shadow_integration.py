@@ -112,7 +112,7 @@ async def client(
         LifespanManager(app) as manager,
         httpx.AsyncClient(transport=httpx.ASGITransport(app=manager.app), base_url="http://gw") as c,
     ):
-        c.app_state = manager.app.state  # type: ignore[attr-defined]
+        c.app_state = app.state  # type: ignore[attr-defined]
         yield c
 
 

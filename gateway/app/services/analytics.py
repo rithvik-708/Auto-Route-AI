@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Float, Select, and_, cast, func, select
+from sqlalchemy import Float, Select, and_, cast, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -115,15 +115,18 @@ class AnalyticsService:
         }
 
     async def tier_distribution(self, hours: int) -> list[dict[str, Any]]:
+        # Labelled so GROUP BY reuses the select expression: two separate bind parameters for
+        # "unrouted" would otherwise make PostgreSQL treat them as different expressions.
+        tier = func.coalesce(IR.selected_tier, literal("unrouted")).label("tier")
         rows = await self._all(
             select(
-                func.coalesce(IR.selected_tier, "unrouted"),
+                tier,
                 func.count(),
                 func.count().filter(IR.fallback_triggered.is_(True)),
                 func.count().filter(IR.success.is_(False)),
             )
             .where(IR.timestamp >= _since(hours))
-            .group_by(func.coalesce(IR.selected_tier, "unrouted"))
+            .group_by(tier)
         )
         return [{"tier": t, "requests": n, "fallbacks": fb, "failed": failed} for t, n, fb, failed in rows]
 
