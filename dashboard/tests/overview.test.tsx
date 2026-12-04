@@ -55,6 +55,9 @@ describe("overview (control room)", () => {
     mockFetch({ "admin/analytics/overview": overview(10), "admin/analytics/latency": latency(10) });
     renderOverview();
     expect(await screen.findByTestId("total-savings")).toHaveTextContent("$0.0242");
+    expect(screen.getByTestId("net-savings")).toHaveTextContent("$0.0205");
+    expect(screen.getByTestId("shadow-eval-cost")).toHaveTextContent("$0.0037");
+    expect(screen.getByTestId("net-cost")).toHaveTextContent("$0.0049");
     expect(screen.getByTestId("actual-spend")).toHaveTextContent("$0.0012");
     expect(screen.getByText("800 ms")).toBeInTheDocument(); // p50
     expect(screen.getByText("Waiting for live requests…")).toBeInTheDocument();

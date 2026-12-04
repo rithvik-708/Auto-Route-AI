@@ -24,6 +24,14 @@ export interface CostSummary {
     avg_cost_per_request: number | null;
     coverage: "complete" | "partial" | "none";
     basis: string;
+    // Net accounting (gateway ≥ Day 3): Net Cost = inference + Shadow-Eval judge cost.
+    shadow_eval_cost?: number;
+    shadow_evaluations?: number;
+    shadow_evaluations_without_cost?: number;
+    net_cost?: number;
+    net_savings?: number;
+    net_savings_pct?: number | null;
+    pricing?: "simulated";
   };
 }
 

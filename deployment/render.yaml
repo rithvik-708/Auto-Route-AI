@@ -1,0 +1,131 @@
+# Render Blueprint for the gateway (API), the Shadow-Eval worker, PostgreSQL and Key Value (Redis).
+# The dashboard deploys separately on Vercel (see deployment/README.md).
+#
+# Create it in the Render dashboard: New > Blueprint > pick this repository and set the
+# Blueprint path to `deployment/render.yaml`. Render prompts for every `sync: false` secret.
+#
+# Field names checked against https://render.com/docs/blueprint-spec. Plans and prices change:
+# confirm them in the Render dashboard before applying. Notes on the choices:
+# * Paid instance types (0.5c-512mb) for the API and the worker. Background workers have no free
+#   plan, preDeployCommand (migrations) needs a paid service, and a free web service sleeps when
+#   idle, which would drop live-event (SSE) connections and stall the evaluation loop.
+# * Key Value uses maxmemoryPolicy noeviction: it holds the evaluation queue, circuit breakers and
+#   the routing threshold, none of which may be silently evicted. It is internal-only.
+# * PostgreSQL is internal-only (ipAllowList: []). Connections:
+#   API (DB_POOL_SIZE 5 + DB_MAX_OVERFLOW 5) + worker (3 + 2) + migrations (1) ≤ 16.
+
+services:
+  - type: web
+    name: llm-gateway
+    runtime: docker
+    rootDir: gateway
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: 0.5c-512mb
+    region: oregon
+    numInstances: 1
+    healthCheckPath: /health
+    # Runs once per deploy, after the build and before the new release takes traffic.
+    preDeployCommand: alembic upgrade head
+    autoDeployTrigger: commit
+    envVars:
+      - fromGroup: gateway-shared
+      - key: SHADOW_EVAL_WORKER_ENABLED
+        value: "false" # evaluations run in the worker service below
+      - key: DB_POOL_SIZE
+        value: "5"
+      - key: DB_MAX_OVERFLOW
+        value: "5"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: gateway-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: gateway-kv
+          property: connectionString
+
+  - type: worker
+    name: shadow-eval-worker
+    runtime: docker
+    rootDir: gateway
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: 0.5c-512mb
+    region: oregon
+    numInstances: 1
+    dockerCommand: python -m app.worker
+    autoDeployTrigger: commit
+    envVars:
+      - fromGroup: gateway-shared
+      - key: SHADOW_EVAL_WORKER_ENABLED
+        value: "true"
+      - key: DB_POOL_SIZE
+        value: "3"
+      - key: DB_MAX_OVERFLOW
+        value: "2"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: gateway-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: gateway-kv
+          property: connectionString
+
+  - type: keyvalue
+    name: gateway-kv
+    region: oregon
+    plan: 256mb
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # internal connections only
+
+databases:
+  - name: gateway-db
+    region: oregon
+    databaseName: gateway
+    user: gateway
+    ipAllowList: [] # internal connections only
+    # plan: omitted = Render's default PostgreSQL instance type; pick one in the dashboard.
+
+envVarGroups:
+  - name: gateway-shared
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      # --- secrets: Render asks for these when the Blueprint is created ---------------------
+      - key: NVIDIA_NIM_API_KEY
+        sync: false
+      - key: GATEWAY_ADMIN_TOKEN # 24+ random chars; the dashboard (Vercel) uses the same value
+        sync: false
+      - key: GATEWAY_API_KEYS # comma-separated client keys for /v1 (OpenAI SDK api_key)
+        sync: false
+      # --- behaviour -------------------------------------------------------------------------
+      - key: GATEWAY_CORS_ORIGINS
+        value: "" # the dashboard calls the gateway server-to-server; no browser CORS needed
+      - key: GATEWAY_RATE_LIMIT_PER_MIN
+        value: "30" # per client key; protects the NIM free-tier quota (≈40 req/min per model)
+      - key: GATEWAY_CHAOS_ENABLED
+        value: "true" # demo chaos controls; still requires the admin token
+      - key: REQUEST_TIMEOUT_SECONDS
+        value: "60"
+      - key: MAX_REQUEST_BODY_BYTES
+        value: "1048576"
+      - key: SHADOW_EVAL_ENABLED
+        value: "true"
+      - key: SHADOW_EVAL_SAMPLE_RATE
+        value: "0.10"
+      - key: SHADOW_EVAL_MAX_CONCURRENCY
+        value: "2"
+      - key: ROUTING_THRESHOLD_INITIAL
+        value: "0.55"
+      - key: ROUTING_QUALITY_TARGET
+        value: "4.0"
+      - key: ROUTING_THRESHOLD_MIN
+        value: "0.25"
+      - key: ROUTING_THRESHOLD_MAX
+        value: "0.85"

@@ -1,8 +1,10 @@
-// Optional HTTP Basic auth for the whole dashboard.
+// HTTP Basic auth for the whole dashboard.
 //
 // The dashboard's server proxy holds the gateway admin token, so anyone who can open the
-// dashboard can operate the gateway. Set DASHBOARD_BASIC_AUTH="user:password" whenever the
-// dashboard is reachable by anyone but you (it is unset for local development on 127.0.0.1).
+// dashboard can operate the gateway (chaos, threshold, sampling). Therefore:
+// * development: DASHBOARD_BASIC_AUTH is optional (local use on 127.0.0.1);
+// * production: it is required. Without it every request gets 503 (fail closed), unless
+//   DASHBOARD_AUTH_DISABLED=true is set explicitly (e.g. behind another auth layer).
 
 import { NextResponse, type NextRequest } from "next/server";
 
@@ -15,7 +17,14 @@ function safeEqual(a: string, b: string): boolean {
 
 export function proxy(request: NextRequest) {
   const expected = process.env.DASHBOARD_BASIC_AUTH;
-  if (!expected) return NextResponse.next();
+  if (!expected) {
+    if (process.env.NODE_ENV !== "production" || process.env.DASHBOARD_AUTH_DISABLED === "true") {
+      return NextResponse.next();
+    }
+    return new NextResponse("Dashboard authentication is not configured (set DASHBOARD_BASIC_AUTH).", {
+      status: 503,
+    });
+  }
   const header = request.headers.get("authorization") ?? "";
   const [scheme, encoded] = header.split(" ");
   if (scheme === "Basic" && encoded) {

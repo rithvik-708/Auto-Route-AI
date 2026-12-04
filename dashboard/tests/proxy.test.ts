@@ -3,6 +3,7 @@ import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DELETE, GET, POST } from "@/app/api/gateway/[...path]/route";
+import { proxy } from "@/proxy";
 
 const ctx = (...path: string[]) => ({ params: Promise.resolve({ path }) });
 
@@ -66,9 +67,59 @@ describe("gateway proxy route", () => {
     expect(await res.json()).toMatchObject({ error: { code: "dashboard_not_configured" } });
   });
 
-  it("returns 502 when the gateway is unreachable", async () => {
+  it("returns 502 when the gateway is unreachable, without revealing its address", async () => {
+    vi.stubEnv("GATEWAY_URL", "http://internal-gateway.example:8000");
     vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("fetch failed"); }));
     const res = await GET(new NextRequest("http://dash.local/api/gateway/health/ready"), ctx("health", "ready"));
     expect(res.status).toBe(502);
+    expect(JSON.stringify(await res.json())).not.toContain("internal-gateway");
+  });
+
+  it("returns 504 when the gateway times out", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new DOMException("timed out", "TimeoutError"); }));
+    const res = await GET(new NextRequest("http://dash.local/api/gateway/admin/routing"), ctx("admin", "routing"));
+    expect(res.status).toBe(504);
+  });
+
+  it("refuses to fall back to localhost in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("GATEWAY_URL", "");
+    const res = await GET(new NextRequest("http://dash.local/api/gateway/admin/routing"), ctx("admin", "routing"));
+    expect(res.status).toBe(503);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("uses the configured gateway URL", async () => {
+    vi.stubEnv("GATEWAY_URL", "https://gw.example.com/");
+    await GET(new NextRequest("http://dash.local/api/gateway/health"), ctx("health"));
+    expect((upstream.mock.calls[0] as [string])[0]).toBe("https://gw.example.com/health");
+  });
+});
+
+describe("dashboard basic auth (proxy.ts)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const req = (auth?: string) =>
+    new NextRequest("http://dash.local/", auth ? { headers: { authorization: auth } } : undefined);
+
+  it("is open in development when unset", () => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("DASHBOARD_BASIC_AUTH", "");
+    expect(proxy(req()).status).toBe(200);
+  });
+
+  it("fails closed in production when unset", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("DASHBOARD_BASIC_AUTH", "");
+    expect(proxy(req()).status).toBe(503);
+    vi.stubEnv("DASHBOARD_AUTH_DISABLED", "true");
+    expect(proxy(req()).status).toBe(200);
+  });
+
+  it("requires the configured credentials", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("DASHBOARD_BASIC_AUTH", "judge:pw");
+    expect(proxy(req()).status).toBe(401);
+    expect(proxy(req(`Basic ${btoa("judge:wrong")}`)).status).toBe(401);
+    expect(proxy(req(`Basic ${btoa("judge:pw")}`)).status).toBe(200);
   });
 });

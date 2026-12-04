@@ -9,7 +9,16 @@
 
 import type { NextRequest } from "next/server";
 
-const GATEWAY_URL = (process.env.GATEWAY_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+// Non-streaming admin calls are bounded; event streams run until the platform's function limit
+// (maxDuration below), after which the browser reconnects and resumes from Last-Event-ID.
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function gatewayUrl(): string | null {
+  const configured = process.env.GATEWAY_URL;
+  if (configured) return configured.replace(/\/+$/, "");
+  // Local development default only: a production build must name its gateway explicitly.
+  return process.env.NODE_ENV === "production" ? null : "http://127.0.0.1:8000";
+}
 const ALLOWED_PATH = /^(admin|health)(\/[A-Za-z0-9._~%:\-/]*)?$/;
 const MAX_BODY_BYTES = 16 * 1024;
 const FORWARD_REQUEST_HEADERS = ["content-type", "last-event-id", "accept"];
@@ -40,8 +49,13 @@ async function forward(request: NextRequest, ctx: { params: Promise<{ path: stri
     return errorResponse(403, "cross_origin_rejected", "Cross-origin state-changing requests are not allowed");
   }
   const token = process.env.GATEWAY_ADMIN_TOKEN;
-  if (!token) {
-    return errorResponse(503, "dashboard_not_configured", "Set GATEWAY_ADMIN_TOKEN in the dashboard environment");
+  const base = gatewayUrl();
+  if (!token || !base) {
+    return errorResponse(
+      503,
+      "dashboard_not_configured",
+      "Set GATEWAY_URL and GATEWAY_ADMIN_TOKEN in the dashboard's server environment",
+    );
   }
 
   const headers = new Headers({ "X-Admin-Token": token });
@@ -57,13 +71,21 @@ async function forward(request: NextRequest, ctx: { params: Promise<{ path: stri
     }
   }
 
-  const target = `${GATEWAY_URL}/${joined}${request.nextUrl.search}`;
+  const target = `${base}/${joined}${request.nextUrl.search}`;
+  const isStream = joined.startsWith("admin/events/stream");
+  const signal = isStream ? request.signal : AbortSignal.any([request.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
   let upstream: Response;
   try {
-    upstream = await fetch(target, { method, headers, body, signal: request.signal, cache: "no-store" });
+    upstream = await fetch(target, { method, headers, body, signal, cache: "no-store" });
   } catch (err) {
     if (request.signal.aborted) return new Response(null, { status: 499 });
-    return errorResponse(502, "gateway_unreachable", `Gateway unreachable at ${GATEWAY_URL}: ${(err as Error).name}`);
+    const timedOut = (err as Error).name === "TimeoutError";
+    // The gateway address stays server-side: the browser only learns that it is unreachable.
+    return errorResponse(
+      timedOut ? 504 : 502,
+      timedOut ? "gateway_timeout" : "gateway_unreachable",
+      timedOut ? "The gateway did not answer in time" : "The gateway is unreachable",
+    );
   }
 
   const outHeaders = new Headers();
@@ -77,6 +99,10 @@ async function forward(request: NextRequest, ctx: { params: Promise<{ path: stri
   }
   return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
 }
+
+// Vercel/Next: keep event streams open as long as the plan allows (Hobby max 300 s); the client
+// reconnects with Last-Event-ID when the function ends, so no events are lost.
+export const maxDuration = 300;
 
 export const GET = forward;
 export const POST = forward;

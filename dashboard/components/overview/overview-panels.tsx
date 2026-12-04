@@ -27,7 +27,7 @@ export function CostPanel({ hours }: { hours: number }) {
   return (
     <Panel
       title="Cost savings"
-      subtitle={`Simulated spend vs. an all-Frontier baseline · last ${hours}h · provider-reported tokens only`}
+      subtitle={`Simulated prices (not NVIDIA billing) vs. an all-Frontier baseline · last ${hours}h · provider-reported tokens only`}
       actions={
         query.data && query.data.costs.coverage !== "complete" && query.data.requests.total > 0 ? (
           <Pill tone="warn">
@@ -43,7 +43,27 @@ export function CostPanel({ hours }: { hours: number }) {
       >
         {(d) => (
           <div className="grid grid-cols-2 gap-x-6 gap-y-4 lg:grid-cols-3">
-            <Stat label="Total savings" value={usd(d.costs.savings)} sub={`${pct(d.costs.savings_pct)} of baseline`} emphasis testId="total-savings" />
+            {d.costs.net_savings !== undefined && (
+              <Stat
+                label="Net savings"
+                value={usd(d.costs.net_savings)}
+                sub={`${pct(d.costs.net_savings_pct ?? null)} of baseline, after judge cost`}
+                emphasis
+                testId="net-savings"
+              />
+            )}
+            {d.costs.shadow_eval_cost !== undefined && (
+              <Stat
+                label="Shadow-Eval cost"
+                value={usd(d.costs.shadow_eval_cost)}
+                sub={`${num(d.costs.shadow_evaluations ?? 0)} judge evaluations`}
+                testId="shadow-eval-cost"
+              />
+            )}
+            {d.costs.net_cost !== undefined && (
+              <Stat label="Net cost" value={usd(d.costs.net_cost)} sub="inference + evaluation" testId="net-cost" />
+            )}
+            <Stat label="Routing savings" value={usd(d.costs.savings)} sub={`${pct(d.costs.savings_pct)} of baseline, before judge cost`} emphasis={d.costs.net_savings === undefined} testId="total-savings" />
             <Stat label="Gateway spend" value={usd(d.costs.actual_cost)} sub="selected models" testId="actual-spend" />
             <Stat label="All-Frontier baseline" value={usd(d.costs.frontier_baseline_cost)} sub="same tokens, frontier prices" />
             <Stat label="Requests" value={num(d.requests.total)} sub={`${num(d.requests.failed)} failed · ${num(d.requests.fallbacks)} fallbacks`} />
