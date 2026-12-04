@@ -25,7 +25,10 @@ from app.resilience.circuit_breaker import CircuitBreakerRegistry, CircuitState
 from app.resilience.redis_store import ThresholdStore
 from app.schemas.openai import ChatCompletionRequest
 from app.schemas.telemetry import TelemetryRecord
+from app.services.event_publisher import EventPublisher, EventType
 from app.services.telemetry import TelemetrySink, sanitize_snippet
+from app.shadow_eval.dispatcher import ShadowEvalDispatcher
+from app.shadow_eval.schemas import Candidate
 
 logger = logging.getLogger("gateway.inference")
 
@@ -65,6 +68,8 @@ class InferenceService:
         executor: FallbackExecutor,
         telemetry: TelemetrySink,
         clock: Callable[[], float] = time.perf_counter,
+        events: EventPublisher | None = None,
+        shadow: ShadowEvalDispatcher | None = None,
     ) -> None:
         self._settings = settings
         self._registry = registry
@@ -74,10 +79,15 @@ class InferenceService:
         self._executor = executor
         self._telemetry = telemetry
         self._clock = clock
+        self._events = events
+        self._shadow = shadow
 
     # ------------------------------------------------------------------ planning
     async def plan(self, request_id: str, req: ChatCompletionRequest, *, allow_explicit_fallback: bool) -> Plan:
         started = self._clock()
+        self._publish(
+            EventType.INFERENCE_STARTED, request_id=request_id, requested_model=req.model, streaming=req.stream
+        )
         messages = req.message_dicts()
         complexity = self._classifier.classify(messages)
         logger.info(
@@ -113,6 +123,17 @@ class InferenceService:
                 "skipped": decision.skipped,
                 "decision_latency_ms": decision.decision_latency_ms,
             },
+        )
+        self._publish(
+            EventType.ROUTING_DECISION,
+            request_id=request_id,
+            complexity=complexity.score,
+            threshold=decision.threshold,
+            intent_tier=decision.intent_tier,
+            model=decision.selected_model,
+            tier=decision.selected_tier,
+            reason=decision.routing_reason,
+            streaming=req.stream,
         )
         return Plan(complexity, decision, started)
 
@@ -159,6 +180,76 @@ class InferenceService:
             self._telemetry.submit(TelemetryRecord(**fields))
         except (ValueError, TypeError) as exc:  # schema bug — surface loudly, never break the response
             logger.error("telemetry_record_invalid", extra={"error_type": type(exc).__name__})
+        self._publish_completion(fields)
+
+    def _publish(self, event: EventType, **fields: Any) -> None:
+        if self._events is not None:
+            self._events.publish(event, **fields)
+
+    def _publish_completion(self, f: dict[str, Any]) -> None:
+        if self._events is None:
+            return
+        request_id = str(f.get("request_id"))
+        self._events.publish(
+            EventType.INFERENCE_COMPLETED,
+            request_id=request_id,
+            model=f.get("selected_model"),
+            tier=f.get("selected_tier"),
+            complexity=f.get("complexity_score"),
+            latency_ms=f.get("latency_ms"),
+            ttft_ms=f.get("time_to_first_token_ms"),
+            input_tokens=f.get("input_tokens"),
+            output_tokens=f.get("output_tokens"),
+            cost=f.get("simulated_total_cost"),
+            baseline_cost=f.get("frontier_baseline_cost"),
+            savings=f.get("simulated_savings"),
+            usage_available=f.get("input_tokens") is not None and f.get("output_tokens") is not None,
+            fallback=bool(f.get("fallback_triggered")),
+            status=f.get("http_status"),
+            success=bool(f.get("success")),
+            streaming=bool(f.get("streaming")),
+            error_type=f.get("error_type"),
+            # Present only when TELEMETRY_STORE_PROMPT_SNIPPET is on (already sanitised).
+            prompt_snippet=f.get("prompt_snippet"),
+        )
+        if f.get("fallback_triggered"):
+            self._events.publish(
+                EventType.FALLBACK_TRIGGERED,
+                request_id=request_id,
+                model=f.get("selected_model"),
+                tier=f.get("selected_tier"),
+                reason=f.get("fallback_reason"),
+                attempts=f.get("attempts"),
+            )
+
+    def _offer_shadow(
+        self,
+        request_id: str,
+        req: ChatCompletionRequest,
+        plan: Plan | None,
+        cfg: ProviderConfig | None,
+        *,
+        text: str | None,
+        success: bool,
+        stream_complete: bool = True,
+    ) -> None:
+        """Hand a finished request to Shadow-Eval. Never blocks: sampling happens in the background."""
+        if self._shadow is None:
+            return
+        self._shadow.offer(
+            Candidate(
+                request_id=request_id,
+                messages=req.message_dicts() if success else [],
+                response_text=text,
+                served_model=cfg.model_id if cfg else None,
+                served_tier=cfg.tier.value if cfg else None,
+                complexity_score=plan.complexity.score if plan else None,
+                success=success,
+                streaming=req.stream,
+                stream_complete=stream_complete,
+                finished_at=self._clock(),
+            )
+        )
 
     def _record_failure(
         self, request_id: str, req: ChatCompletionRequest, plan: Plan | None, exc: GatewayError, started: float
@@ -181,6 +272,7 @@ class InferenceService:
             attempts=attempts,
             prompt_snippet=self._snippet(req),
         )
+        self._offer_shadow(request_id, req, plan, None, text=None, success=False)
 
     # ------------------------------------------------------------------ non-streaming
     async def chat(
@@ -246,6 +338,8 @@ class InferenceService:
                 "savings_usd": costs.savings,
             },
         )
+        # Hand off to Shadow-Eval only now that the response is final; offer() never blocks.
+        self._offer_shadow(request_id, req, plan, cfg, text=_completion_text(response.body), success=True)
         return ChatResult(body=response.body, headers=headers)
 
     # ------------------------------------------------------------------ streaming
@@ -290,6 +384,12 @@ class InferenceService:
         breaker_recorded = False
         ttft_ms = round((opened.first_event_at - started) * 1000, 2)
         wants_usage = req.client_wants_usage
+        # Buffer the text only for requests that will be sampled (deterministic pre-check, no I/O).
+        capture: list[str] | None = (
+            [] if self._shadow is not None and self._shadow.wants_capture(request_id, cfg.tier.value) else None
+        )
+        captured_chars = 0
+        capture_limit = self._settings.shadow_eval_max_response_chars + 1
 
         async def events() -> AsyncIterator[Any]:
             yield opened.first_event
@@ -304,6 +404,11 @@ class InferenceService:
                     chunk = json.loads(ev.data)
                 except json.JSONDecodeError:
                     chunk = None
+                if capture is not None and captured_chars < capture_limit and isinstance(chunk, dict):
+                    piece = _delta_text(chunk)
+                    if piece:
+                        capture.append(piece)
+                        captured_chars += len(piece)
                 if isinstance(chunk, dict) and chunk.get("usage"):
                     parsed = Usage.from_payload(chunk["usage"])
                     usage = parsed or usage
@@ -391,3 +496,29 @@ class InferenceService:
                     "savings_usd": costs.savings,
                 },
             )
+            # Only a stream that finished cleanly is a valid evaluation example.
+            self._offer_shadow(
+                request_id,
+                req,
+                plan,
+                cfg,
+                text="".join(capture) if capture is not None else None,
+                success=success,
+                stream_complete=success,
+            )
+
+
+def _completion_text(body: dict[str, Any]) -> str | None:
+    try:
+        content = body["choices"][0]["message"].get("content")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+    return content if isinstance(content, str) else None
+
+
+def _delta_text(chunk: dict[str, Any]) -> str | None:
+    try:
+        content = chunk["choices"][0]["delta"].get("content")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+    return content if isinstance(content, str) else None

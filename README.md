@@ -1,10 +1,15 @@
-# LLM Inference Gateway — Day 1
+# LLM Inference Gateway
 
 An OpenAI-compatible, cost-aware inference gateway in front of NVIDIA NIM. It scores each request's
 complexity locally, routes cheap requests to a fast model and hard ones to a frontier model, and
 fails over automatically when a provider rate-limits, errors or times out. A Redis-backed circuit
 breaker, chaos-injection admin API and PostgreSQL telemetry make the behaviour observable and
 demonstrable.
+
+**Day 2** adds a quality feedback loop and a control room: a sample of Fast-tier answers is graded
+asynchronously by the frontier model (Shadow-Eval), an adaptive controller moves the routing
+threshold based on those AI-judge scores, every gateway event is streamed over SSE, and a Next.js
+dashboard (`dashboard/`) shows it all on real data. See [Day 2](#day-2--shadow-eval-adaptive-routing-control-room).
 
 > **Prices are simulated** (USD per 1M tokens) for benchmarking cost-aware routing; they are not
 > NVIDIA billing rates. Savings = cost on the frontier model − cost on the model actually used,
@@ -218,10 +223,133 @@ Precedence: process env > `gateway/.env` > repo-root `.env`.
 - `n > 1` is forwarded as-is; whether a NIM model honours it is model-dependent.
 - Streaming latency recorded in the breaker is whole-stream duration.
 
-## Day 2 integration points
+## Day 2 — Shadow-Eval, adaptive routing, control room
 
-- **Shadow-Eval:** consume `inference_requests` (fast-tier rows), grade with the frontier model, and
-  call `ThresholdStore.set(value, source="shadow_eval")` or `PUT /admin/routing`.
-- **Dashboard:** `/health/providers`, `/admin/circuit-breakers`, `/admin/chaos`, `/admin/routing`
-  for live state; `inference_requests` for time series (tier/timestamp index); the
-  `/admin/routing/preview` endpoint for an interactive "where would this prompt go" panel.
+```text
+ request ─▶ InferenceService ─▶ response to client (no added latency)
+               │ after completion: sampled? (sha256(request_id) < rate, fast tier, success)
+               ▼
+   ShadowEvalDispatcher (bounded in-process queue, never awaited by the request path)
+               │ XADD (Lua: dedup + bounded)
+               ▼
+   Redis Stream gateway:shadow_eval:jobs ── group "shadow-eval" ── retry ZSET ── dead-letter stream
+               │ XREADGROUP / XAUTOCLAIM (crash recovery)
+               ▼
+   ShadowEvalWorker ×N ─▶ Judge (frontier model, temperature 0, JSON-only rubric)
+               │ persist row, then XACK
+               ▼
+   PostgreSQL shadow_evaluations ─▶ ThresholdController ─▶ Redis threshold (Lua CAS)
+                                                     └──▶ routing_threshold_history
+   Everything above ─▶ EventPublisher ─▶ Redis Stream gateway:events ─▶ GET /admin/events/stream (SSE)
+                                                                         └▶ dashboard (Next.js)
+```
+
+### Shadow evaluation (`gateway/app/shadow_eval/`)
+
+- **Sampling** is deterministic per request ID (`sampler.py`), default 10 % of successful
+  Fast-tier responses (`SHADOW_EVAL_SAMPLE_RATE`, `SHADOW_EVAL_TIERS`). Streaming responses are
+  buffered only when sampled and enqueued only after the stream completes cleanly; a client
+  disconnect or mid-stream error enqueues nothing.
+- **Queue** (`queue.py`): Redis Streams consumer group, at-least-once delivery. Enqueue is
+  deduplicated by request ID and bounded (`SHADOW_EVAL_QUEUE_MAX_SIZE`; overflow is counted, not
+  silently dropped). Failures retry with full-jitter backoff via a ZSET; after
+  `SHADOW_EVAL_MAX_ATTEMPTS` the job goes to a dead-letter stream and a `failed` row is stored.
+  Jobs are acknowledged only after the database commit.
+- **Judge** (`rubric.py`, `judge.py`): the prompt and candidate answer are fenced as untrusted data
+  with a random nonce and the judge is told not to follow instructions inside them. Output must be
+  a single JSON object (scores 1–5 for correctness, completeness, relevance, clarity, instruction
+  following; overall; reason; `needs_stronger_model`) validated by a strict pydantic model; one
+  bounded repair re-ask is made for malformed output. If the frontier breaker is OPEN the job is
+  deferred. The judge reads breaker state but never records into it, so evaluation load cannot
+  trip user traffic.
+- **Privacy:** payloads are truncated (`SHADOW_EVAL_MAX_*_CHARS`), live only in the Redis job, and
+  are persisted only with `SHADOW_EVAL_STORE_PAYLOADS=true`. Prompt/answer text never appears in
+  logs or events. Rows older than `SHADOW_EVAL_RETENTION_DAYS` are purged.
+- Runtime controls (enable, sample rate, pause) live in Redis and can be changed from the dashboard.
+
+### Adaptive threshold (`shadow_eval/adaptation.py`)
+
+Rolling average of the last `ROUTING_QUALITY_WINDOW` completed Fast-tier evaluations vs
+`ROUTING_QUALITY_TARGET` (4.0):
+
+| Condition | Action |
+|---|---|
+| fewer than `ROUTING_MIN_EVALUATIONS` new evaluations, or within cooldown | hold |
+| average < target | lower by one step (two steps if the gap ≥ `ROUTING_LARGE_GAP`) → more traffic to Frontier |
+| average ≥ target + `ROUTING_INCREASE_MARGIN` | raise by one step → more traffic to Fast |
+| otherwise | hold (hysteresis band) |
+
+The result is clamped to [`ROUTING_THRESHOLD_MIN`, `ROUTING_THRESHOLD_MAX`]. A Redis lock plus a
+Lua compare-and-set make concurrent workers produce at most one adjustment per window. Manual mode
+(`PATCH /admin/routing/threshold`) always wins until `POST /admin/routing/adaptive-mode` re-enables
+the controller. Every change is written to `routing_threshold_history`. Breaker health still
+filters candidates, so the threshold never routes to an unhealthy model. The policy sits behind an
+`AdaptationPolicy` protocol so it can be replaced.
+
+### Live events
+
+`GET /admin/events/stream` (admin token) is Server-Sent Events backed by the capped Redis Stream
+`gateway:events`: `inference_started`, `routing_decision`, `inference_completed`,
+`fallback_triggered`, `circuit_breaker_opened/closed`, `provider_health_changed`, `chaos_injected`,
+`shadow_eval_queued/completed`, `threshold_adjusted`. Events carry whitelisted scalar fields only.
+Reconnects resume from `Last-Event-ID` (or `?last_event_id=`); heartbeats every 15 s; at most
+`EVENTS_MAX_CONNECTIONS` streams. Publishing is non-blocking and never slows a request.
+
+### Admin API additions
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /admin/analytics/{overview,costs,latency,requests}` | aggregates from Postgres (`?hours=`), paginated request history |
+| `GET /admin/providers/metrics` | live breaker window + historical per-model metrics |
+| `GET /admin/evaluations`, `/summary`, `/queue`, `/{request_id}` | evaluation history, KPIs, queue/worker stats |
+| `GET`/`PATCH /admin/shadow-eval/config` | runtime sampling controls |
+| `GET /admin/routing`, `GET /admin/routing/history` | threshold state, explanation, change log |
+| `PATCH /admin/routing/threshold`, `POST /admin/routing/adaptive-mode` | manual override / re-enable controller |
+| `GET /admin/events/stream` | SSE |
+
+Mutating admin routes are rate limited per minute (`GATEWAY_ADMIN_RATE_LIMIT_PER_MIN`).
+Analytics endpoints return `503 analytics_unavailable` when Postgres is not configured.
+
+### Dashboard (`dashboard/`)
+
+Next.js (App Router) + TypeScript + Tailwind + Recharts + TanStack Query. Pages: Overview (cost,
+tier distribution, latency, live requests), Requests, Providers, Evaluations, Routing,
+Settings & chaos. One shared `EventSource` invalidates affected queries instead of polling.
+
+The browser never sees the admin token: all calls go to the dashboard's own
+`/api/gateway/*` route, which forwards only `admin/*` and `health/*` paths to `GATEWAY_URL` and adds
+`X-Admin-Token` server-side. State-changing calls must be same-origin; set
+`DASHBOARD_BASIC_AUTH=user:password` to protect the whole dashboard.
+
+```bash
+cd dashboard
+cp .env.example .env.local      # set GATEWAY_URL and GATEWAY_ADMIN_TOKEN
+npm install
+npm run dev                     # http://localhost:3000
+npm run lint && npm run typecheck && npm test && npm run build
+```
+
+### Demo traffic
+
+```bash
+python scripts/demo_traffic.py --requests 100 --concurrency 2 --rpm 30 --mix 6:3:1
+python scripts/demo_traffic.py --duration 300 --chaos --admin-token "$GATEWAY_ADMIN_TOKEN"
+```
+
+A token bucket caps the rate (≤ 40 RPM) and a semaphore caps concurrency. The summary reports
+success rate, client-measured p50/p95/p99, tier distribution, fallbacks and the gateway's simulated
+cost (responses without provider usage are excluded, not estimated).
+
+### Known limitations (Day 2)
+
+- **Judge scores are an AI estimate, not ground truth.** The frontier model grading a smaller model
+  has its own biases (verbosity, self-preference) and is not human-verified.
+- **The controller is a heuristic** step controller with hysteresis; it is not a learned or
+  statistically tested policy, and a small window can react to noise.
+- Shadow-Eval costs frontier tokens: at 10 % sampling, roughly one judge call per ten Fast requests.
+- Delivery is at-least-once: a crash after the database commit but before `XACK` re-delivers the
+  job, which can store a second evaluation row for the same request (`request_id` is indexed, not
+  unique). Enqueue itself is deduplicated by request ID.
+- Events are best-effort: if the in-process publish queue is full, events are dropped and counted.
+- No Alembic migrations yet; new tables are created by `create_all`.
+- The dashboard is not included in `docker-compose`; run it with `npm`.

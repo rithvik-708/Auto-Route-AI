@@ -80,6 +80,13 @@ async def ready(request: Request) -> JSONResponse:
     else:
         checks["postgres"] = {"status": "not_configured"}
     checks["telemetry"] = container.telemetry.stats()
+    if container.events is not None:
+        checks["events"] = container.events.stats()
+    if container.eval_worker is not None:
+        checks["shadow_eval_worker"] = {
+            "running": container.eval_worker.running,
+            "concurrency": container.eval_worker.concurrency,
+        }
     checks["providers_registered"] = len(container.registry)
     required = ["redis"] + (["postgres"] if container.db_engine is not None else [])
     ok = all(checks[name]["status"] == "ok" for name in required)

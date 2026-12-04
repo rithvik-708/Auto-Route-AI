@@ -5,7 +5,19 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Double, Index, Integer, String, Text, Uuid
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Double,
+    Identity,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    Uuid,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -52,3 +64,64 @@ class InferenceRequest(Base):
         # Dashboard time-series per tier.
         Index("ix_inference_requests_tier_timestamp", "selected_tier", "timestamp"),
     )
+
+
+class ShadowEvaluation(Base):
+    """AI-judge evaluation of a sampled response (judge-estimated quality, not ground truth).
+
+    ``request_id`` links to ``inference_requests.request_id``. It is not a foreign key because that
+    column is not unique (telemetry rows are append-only and may be written after the evaluation
+    is queued); the join is by value. Raw text columns stay NULL unless SHADOW_EVAL_STORE_PAYLOADS.
+    """
+
+    __tablename__ = "shadow_evaluations"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    candidate_model: Mapped[str] = mapped_column(String(256), nullable=False)
+    candidate_tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    judge_model: Mapped[str] = mapped_column(String(256), nullable=False)
+    complexity_score: Mapped[float | None] = mapped_column(Double)
+    overall_score: Mapped[int | None] = mapped_column(SmallInteger)
+    correctness_score: Mapped[int | None] = mapped_column(SmallInteger)
+    completeness_score: Mapped[int | None] = mapped_column(SmallInteger)
+    relevance_score: Mapped[int | None] = mapped_column(SmallInteger)
+    clarity_score: Mapped[int | None] = mapped_column(SmallInteger)
+    instruction_following_score: Mapped[int | None] = mapped_column(SmallInteger)
+    reason: Mapped[str | None] = mapped_column(Text)
+    needs_stronger_model: Mapped[bool | None] = mapped_column(Boolean)
+    evaluation_latency_ms: Mapped[float | None] = mapped_column(Double)
+    queue_wait_ms: Mapped[float | None] = mapped_column(Double)
+    evaluation_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    error_type: Mapped[str | None] = mapped_column(String(64))
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    prompt_text: Mapped[str | None] = mapped_column(Text)
+    candidate_text: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index("ix_shadow_evaluations_request_id", "request_id"),
+        Index("ix_shadow_evaluations_created_at", "created_at"),
+        Index("ix_shadow_evaluations_candidate_model", "candidate_model"),
+        Index("ix_shadow_evaluations_overall_score", "overall_score"),
+        # Controller window: latest completed evaluations per tier.
+        Index("ix_shadow_evaluations_status_tier_id", "evaluation_status", "candidate_tier", "id"),
+    )
+
+
+class RoutingThresholdHistory(Base):
+    """Audit log of every routing-threshold change (adaptive or manual)."""
+
+    __tablename__ = "routing_threshold_history"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    previous_threshold: Mapped[float | None] = mapped_column(Double)
+    new_threshold: Mapped[float] = mapped_column(Double, nullable=False)
+    rolling_quality_score: Mapped[float | None] = mapped_column(Double)
+    evaluation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    adjustment_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    controller_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_routing_threshold_history_created_at", "created_at"),)

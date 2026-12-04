@@ -18,9 +18,13 @@ from urllib.parse import urlparse
 
 import pytest
 from redis.asyncio import Redis
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.config import Settings
 from app.core.exceptions import ProviderError
+from app.db.models import InferenceRequest, RoutingThresholdHistory, ShadowEvaluation
+from app.db.session import create_engine, init_schema, ping
 from app.providers.base import ProviderConfig, ProviderResponse, SSEEvent, Tier, Usage
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -64,6 +68,10 @@ def make_settings(**overrides: Any) -> Settings:
         "gateway_api_keys": "",
         "gateway_explicit_fallback": False,
         "log_level": "WARNING",
+        # Day 2: off by default so Day 1 tests see exactly their own upstream calls.
+        "shadow_eval_enabled": False,
+        "shadow_eval_worker_enabled": False,
+        "routing_threshold_initial": None,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)
@@ -104,6 +112,26 @@ async def redis() -> AsyncIterator[Redis]:
     finally:
         await client.flushdb()
         await client.aclose()
+
+
+# --------------------------------------------------------------------------- postgres
+@pytest.fixture
+async def engine() -> AsyncIterator[AsyncEngine]:
+    """Clean test database (all gateway tables emptied before each test)."""
+    eng = create_engine(TEST_DATABASE_URL)
+    try:
+        await ping(eng)
+    except Exception as exc:
+        await eng.dispose()
+        unavailable(f"PostgreSQL unavailable at test database: {type(exc).__name__}")
+    await init_schema(eng)
+    async with eng.begin() as conn:
+        for table in (InferenceRequest, ShadowEvaluation, RoutingThresholdHistory):
+            await conn.execute(delete(table))
+    try:
+        yield eng
+    finally:
+        await eng.dispose()
 
 
 # --------------------------------------------------------------------------- fake providers

@@ -221,10 +221,18 @@ class CircuitBreakerRegistry:
 
     PREFIX = "gateway:circuit:"
 
-    def __init__(self, redis: Redis, config: BreakerConfig, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        redis: Redis,
+        config: BreakerConfig,
+        clock: Callable[[], float] = time.time,
+        on_transition: Callable[[str, str, dict[str, Any]], None] | None = None,
+    ) -> None:
         self._redis = redis
         self.config = config
         self._clock = clock
+        # Synchronous, non-blocking observer (e.g. the dashboard event publisher).
+        self.on_transition = on_transition
         self._acquire = redis.register_script(_ACQUIRE)
         self._success = redis.register_script(_RECORD_SUCCESS)
         self._failure = redis.register_script(_RECORD_FAILURE)
@@ -253,6 +261,20 @@ class CircuitBreakerRegistry:
                 else logging.INFO
             )
             logger.log(level, "circuit_transition", extra={"model": model, "transition": transition, **extra})
+            if self.on_transition is not None:
+                try:
+                    self.on_transition(model, transition, extra)
+                except Exception as exc:  # an observer must never break breaker bookkeeping
+                    logger.error("circuit_observer_failed", extra={"error_type": type(exc).__name__})
+
+    async def reset(self, model: str) -> None:
+        await self._redis.delete(*self.keys(model).values())
+        logger.info("circuit_reset", extra={"model": model})
+        if self.on_transition is not None:
+            try:
+                self.on_transition(model, "RESET->CLOSED", {})
+            except Exception as exc:
+                logger.error("circuit_observer_failed", extra={"error_type": type(exc).__name__})
 
     async def acquire(self, model: str) -> Permit:
         k, c = self.keys(model), self.config
@@ -304,10 +326,6 @@ class CircuitBreakerRegistry:
 
     async def release_probe(self, model: str) -> None:
         await self._release(keys=[self.keys(model)["half_open_probes"]])
-
-    async def reset(self, model: str) -> None:
-        await self._redis.delete(*self.keys(model).values())
-        logger.info("circuit_reset", extra={"model": model})
 
     async def snapshot(self, model: str) -> BreakerSnapshot:
         """Read-only view of a breaker (does not mutate state)."""

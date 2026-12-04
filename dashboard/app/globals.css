@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+/* Control-room theme: near-black page, slightly lifted panels, hairline borders.
+   Series colors are the validated dark categorical steps (checked against --panel #131313);
+   status colors are reserved for state and always ship with an icon + label. */
+:root {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --panel: #131313;
+  --panel-2: #181818;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --text-muted: #6e6e6e;
+  --grid: #262626;
+  --axis: #474747;
+
+  --series-1: #338ced; /* blue   — fast tier / primary series */
+  --series-2: #e76624; /* orange — balanced tier */
+  --series-3: #00a888; /* aqua   — frontier tier */
+  --series-4: #d28e05; /* yellow — backup tier */
+  --series-5: #e24d8b; /* magenta */
+
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-panel: var(--panel);
+  --color-panel-2: var(--panel-2);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-ink: var(--text-primary);
+  --color-ink-2: var(--text-secondary);
+  --color-ink-3: var(--text-muted);
+  --color-good: var(--good);
+  --color-warning: var(--warning);
+  --color-serious: var(--serious);
+  --color-critical: var(--critical);
+  --color-s1: var(--series-1);
+  --color-s2: var(--series-2);
+  --color-s3: var(--series-3);
+  --color-s4: var(--series-4);
+  --color-s5: var(--series-5);
+  --font-sans: var(--font-geist-sans), system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+}
+
+html,
+body {
+  background: var(--page);
+  color: var(--text-primary);
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Recharts: recessive chrome */
+.recharts-cartesian-grid line {
+  stroke: var(--grid);
+}
+.recharts-cartesian-axis-line,
+.recharts-cartesian-axis-tick-line {
+  stroke: var(--axis);
+}
+.recharts-text {
+  fill: var(--text-secondary);
+  font-size: 11px;
+}
+
+:focus-visible {
+  outline: 1px solid var(--series-1);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

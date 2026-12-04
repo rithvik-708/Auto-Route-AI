@@ -3,36 +3,17 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
 
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.db.models import InferenceRequest
-from app.db.session import create_engine, create_sessionmaker, init_schema, ping
+from app.db.session import create_engine, create_sessionmaker
 from app.schemas.telemetry import TelemetryRecord
 from app.services.telemetry import PostgresTelemetrySink, sanitize_snippet
-from tests.conftest import TEST_DATABASE_URL, unavailable
 
 pytestmark = pytest.mark.postgres
-
-
-@pytest.fixture
-async def engine() -> AsyncIterator[AsyncEngine]:
-    eng = create_engine(TEST_DATABASE_URL)
-    try:
-        await ping(eng)
-    except Exception as exc:
-        await eng.dispose()
-        unavailable(f"PostgreSQL unavailable at test database: {type(exc).__name__}")
-    await init_schema(eng)
-    async with eng.begin() as conn:
-        await conn.execute(delete(InferenceRequest))
-    try:
-        yield eng
-    finally:
-        await eng.dispose()
 
 
 def record(**kw: object) -> TelemetryRecord:

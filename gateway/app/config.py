@@ -11,7 +11,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 GATEWAY_DIR = Path(__file__).resolve().parent.parent
@@ -81,6 +81,57 @@ class Settings(BaseSettings):
     telemetry_flush_interval_seconds: float = 0.5
     telemetry_store_prompt_snippet: bool = False
 
+    # --- Shadow-Eval (Day 2) ---------------------------------------------------------------
+    shadow_eval_enabled: bool = True
+    shadow_eval_sample_rate: float = Field(default=0.10, ge=0.0, le=1.0)
+    # Below this many completed evaluations the dashboard flags the quality estimate as thin.
+    shadow_eval_min_requests: int = Field(default=20, ge=1)
+    shadow_eval_max_concurrency: int = Field(default=2, ge=1, le=16)
+    shadow_eval_queue_max_size: int = Field(default=1000, ge=1, le=100_000)
+    shadow_eval_tiers: str = "fast"  # comma-separated served tiers eligible for sampling
+    shadow_eval_max_attempts: int = Field(default=4, ge=1, le=10)
+    shadow_eval_retry_base_delay_seconds: float = Field(default=2.0, ge=0.0)
+    shadow_eval_retry_max_delay_seconds: float = Field(default=60.0, ge=0.0)
+    shadow_eval_visibility_timeout_seconds: int = Field(default=180, ge=5)
+    shadow_eval_judge_model: str = ""  # empty = the registry's frontier model
+    shadow_eval_judge_timeout_seconds: float = Field(default=120.0, gt=0)
+    shadow_eval_judge_max_tokens: int = Field(default=1024, ge=64, le=8192)
+    shadow_eval_malformed_retries: int = Field(default=1, ge=0, le=3)
+    shadow_eval_max_prompt_chars: int = Field(default=8000, ge=100, le=100_000)
+    shadow_eval_max_response_chars: int = Field(default=8000, ge=100, le=100_000)
+    # Raw prompt/answer text is persisted only when explicitly enabled.
+    shadow_eval_store_payloads: bool = False
+    shadow_eval_retention_days: int = Field(default=30, ge=0)  # 0 = keep forever
+    shadow_eval_dispatch_queue_size: int = Field(default=1000, ge=10)
+    # Run evaluation consumers in this process (disable for API-only replicas).
+    shadow_eval_worker_enabled: bool = True
+
+    # --- Adaptive routing controller (Day 2) ----------------------------------------------
+    # ROUTING_THRESHOLD_INITIAL wins over the Day 1 GATEWAY_DEFAULT_THRESHOLD when set.
+    routing_threshold_initial: float | None = Field(default=None, ge=0.0, le=1.0)
+    routing_threshold_min: float = Field(default=0.25, ge=0.0, le=1.0)
+    routing_threshold_max: float = Field(default=0.85, ge=0.0, le=1.0)
+    routing_quality_target: float = Field(default=4.0, ge=1.0, le=5.0)
+    routing_quality_window: int = Field(default=50, ge=1, le=10_000)
+    routing_min_evaluations: int = Field(default=20, ge=1)
+    routing_adjustment_step: float = Field(default=0.05, gt=0.0, le=0.5)
+    routing_adjustment_cooldown_seconds: int = Field(default=120, ge=0)
+    # Hysteresis: raise only when quality clears the target by this margin.
+    routing_increase_margin: float = Field(default=0.3, ge=0.0, le=4.0)
+    # A quality gap at least this large lowers the threshold by two steps instead of one.
+    routing_large_gap: float = Field(default=0.3, gt=0.0, le=4.0)
+
+    # --- Live events (Day 2) ---------------------------------------------------------------
+    events_enabled: bool = True
+    events_stream_maxlen: int = Field(default=5000, ge=100)
+    events_queue_size: int = Field(default=5000, ge=10)
+    events_max_connections: int = Field(default=20, ge=1, le=1000)
+    events_heartbeat_seconds: float = Field(default=15.0, gt=0)
+
+    # --- Dashboard access (Day 2) ----------------------------------------------------------
+    gateway_cors_origins: str = ""  # comma-separated; empty = no cross-origin access
+    gateway_admin_rate_limit_per_min: int = Field(default=60, ge=1)
+
     # --- HTTP client --------------------------------------------------------------------
     http_max_connections: int = 100
     http_max_keepalive_connections: int = 20
@@ -98,6 +149,28 @@ class Settings(BaseSettings):
     def api_keys(self) -> frozenset[str]:
         raw = self.gateway_api_keys.get_secret_value()
         return frozenset(k.strip() for k in raw.split(",") if k.strip())
+
+    @property
+    def initial_threshold(self) -> float:
+        if self.routing_threshold_initial is not None:
+            return self.routing_threshold_initial
+        return self.gateway_default_threshold
+
+    @property
+    def shadow_eval_tier_set(self) -> frozenset[str]:
+        return frozenset(t.strip().lower() for t in self.shadow_eval_tiers.split(",") if t.strip())
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.gateway_cors_origins.split(",") if o.strip()]
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> Settings:
+        if self.routing_threshold_min > self.routing_threshold_max:
+            raise ValueError("ROUTING_THRESHOLD_MIN must not exceed ROUTING_THRESHOLD_MAX")
+        if self.shadow_eval_retry_base_delay_seconds > self.shadow_eval_retry_max_delay_seconds:
+            raise ValueError("SHADOW_EVAL_RETRY_BASE_DELAY_SECONDS must not exceed the max delay")
+        return self
 
     @property
     def model_overrides(self) -> dict[str, str]:
