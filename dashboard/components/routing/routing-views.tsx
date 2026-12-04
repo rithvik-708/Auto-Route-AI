@@ -81,9 +81,10 @@ export function ThresholdHistoryPanels() {
   return (
     <QueryState query={query}>
       {(d) => {
-        // API returns newest first; charts read left-to-right in time.
-        const chronological = [...d.items].reverse();
-        const points = chronological.map((c) => ({
+        // API returns the newest N changes in chronological order: charts use it as-is,
+        // the log lists newest first.
+        const newestFirst = [...d.items].reverse();
+        const points = d.items.map((c) => ({
           bucket: c.created_at,
           threshold: c.new_threshold,
           quality: c.rolling_quality_score,
@@ -124,7 +125,7 @@ export function ThresholdHistoryPanels() {
                 <EmptyState title="No adjustments recorded" />
               ) : (
                 <div className="max-h-80 overflow-y-auto">
-                  <table className="w-full text-left text-[12px] tabular">
+                  <table className="w-full text-left text-[12px] tabular" data-testid="adjustment-log">
                     <thead className="sticky top-0 bg-panel text-[11px] text-ink-3">
                       <tr className="border-b border-line">
                         <th className="py-1.5 font-normal">Time</th>
@@ -136,7 +137,7 @@ export function ThresholdHistoryPanels() {
                       </tr>
                     </thead>
                     <tbody>
-                      {d.items.map((c) => (
+                      {newestFirst.map((c) => (
                         <tr key={c.id} className="border-b border-line/60 align-top">
                           <td className="py-1.5 pr-3 text-ink-2">{dateTime(c.created_at)}</td>
                           <td className="py-1.5 pr-3">

@@ -16,7 +16,7 @@ then clears it. Requires GATEWAY_ADMIN_TOKEN (and GATEWAY_CHAOS_ENABLED=true on 
 
 Usage:
   python scripts/demo_traffic.py --requests 100 --concurrency 2 --rpm 30
-  python scripts/demo_traffic.py --duration 300 --mix 6:3:1
+  python scripts/demo_traffic.py --duration 300 --mix 6:3:1 --interval 3
   python scripts/demo_traffic.py --requests 30 --chaos --admin-token "$GATEWAY_ADMIN_TOKEN"
 """
 
@@ -231,6 +231,7 @@ async def main() -> int:
     ap.add_argument("--requests", type=int, default=12, help="number of requests (ignored with --duration)")
     ap.add_argument("--duration", type=float, default=None, help="run for this many seconds instead")
     ap.add_argument("--rpm", type=float, default=12.0, help="overall request rate cap (max 40)")
+    ap.add_argument("--interval", type=float, default=None, help="seconds between request starts (overrides --rpm)")
     ap.add_argument("--concurrency", type=int, default=2, help="max requests in flight")
     ap.add_argument("--mix", type=parse_mix, default=parse_mix("6:3:1"), help="simple:medium:complex weights")
     ap.add_argument("--max-tokens", type=int, default=256)
@@ -239,8 +240,12 @@ async def main() -> int:
     ap.add_argument("--admin-token", default=os.environ.get("GATEWAY_ADMIN_TOKEN"))
     ap.add_argument("--api-key", default=os.environ.get("GATEWAY_CLIENT_KEY"), help="gateway client key, if enabled")
     args = ap.parse_args()
+    if args.interval is not None:
+        if args.interval <= 0:
+            ap.error("--interval must be > 0")
+        args.rpm = 60.0 / args.interval
     if args.rpm <= 0 or args.rpm > 40:
-        ap.error("--rpm must be in (0, 40] to respect the NIM free tier")
+        ap.error("--rpm must be in (0, 40] (--interval >= 1.5 s) to respect the NIM free tier")
     if args.concurrency < 1:
         ap.error("--concurrency must be >= 1")
     if args.duration is None and args.requests < 1:

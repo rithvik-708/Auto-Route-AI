@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { EvaluationDrawer, EvaluationHistory, EvaluationSummaryPanels } from "@/components/evaluations/evaluation-views";
 import { ProviderGrid } from "@/components/providers/provider-grid";
-import { RoutingStatePanel } from "@/components/routing/routing-views";
+import { RoutingStatePanel, ThresholdHistoryPanels } from "@/components/routing/routing-views";
 import { ChaosPanel, ShadowEvalControls, ThresholdControls } from "@/components/settings/settings-forms";
 
 import { evaluation, provider, routing, shadowConfig, summary } from "./fixtures";
@@ -85,6 +85,32 @@ describe("routing", () => {
   });
 });
 
+describe("routing history", () => {
+  it("lists adjustments newest first from the chronological API response", async () => {
+    const change = (id: number, prev: number, next: number, at: string) => ({
+      id,
+      previous_threshold: prev,
+      new_threshold: next,
+      rolling_quality_score: 3.5,
+      evaluation_count: 20,
+      adjustment_reason: `change ${id}`,
+      source: "adaptive",
+      controller_version: "step-hysteresis-v1",
+      created_at: at,
+    });
+    const { calls } = mockFetch({
+      "admin/routing/history": {
+        items: [change(1, 0.55, 0.45, "2026-12-04T10:00:00Z"), change(2, 0.45, 0.4, "2026-12-04T11:00:00Z")],
+      },
+    });
+    renderWithClient(<ThresholdHistoryPanels />);
+    const rows = within(await screen.findByTestId("adjustment-log")).getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("change 2");
+    expect(rows[2]).toHaveTextContent("change 1");
+    expect(calls[0].url.searchParams.get("limit")).toBe("500");
+  });
+});
+
 describe("controls", () => {
   it("injects chaos with the selected model, type and duration", async () => {
     const { calls } = mockFetch({
@@ -159,6 +185,16 @@ describe("controls", () => {
     renderWithClient(<ThresholdControls />);
     await userEvent.click(await screen.findByRole("button", { name: /Return to adaptive mode/ }));
     await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ enabled: true }));
+  });
+
+  it("freezes the threshold by switching adaptive mode off", async () => {
+    const { calls } = mockFetch({
+      "admin/routing": routing(),
+      "POST admin/routing/adaptive-mode": routing({ mode: "manual" }),
+    });
+    renderWithClient(<ThresholdControls />);
+    await userEvent.click(await screen.findByRole("button", { name: /Switch to manual/ }));
+    await waitFor(() => expect(calls.find((c) => c.method === "POST")?.body).toEqual({ enabled: false }));
   });
 
   it("converts the sample-rate percentage to a fraction and toggles pause", async () => {

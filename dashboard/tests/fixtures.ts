@@ -1,4 +1,12 @@
-import type { Evaluation, EvaluationSummary, ProviderMetric, RoutingState, ShadowEvalConfig } from "@/lib/types";
+import type {
+  Evaluation,
+  EvaluationSummary,
+  LatencyResponse,
+  Overview,
+  ProviderMetric,
+  RoutingState,
+  ShadowEvalConfig,
+} from "@/lib/types";
 
 export function provider(over: Partial<ProviderMetric> = {}): ProviderMetric {
   return {
@@ -121,4 +129,44 @@ export function shadowConfig(over: Partial<ShadowEvalConfig> = {}): ShadowEvalCo
     source: "defaults",
     ...over,
   };
+}
+
+export function overview(total = 10, over: Partial<Overview> = {}): Overview {
+  return {
+    window_hours: 24,
+    requests: { total, successful: total, failed: 0, with_usage: total, without_usage: 0, fallbacks: total ? 1 : 0, streaming: 0 },
+    tokens: { input: 1000, output: 2000 },
+    costs: {
+      actual_cost: 0.0012,
+      frontier_baseline_cost: 0.0254,
+      savings: 0.0242,
+      savings_pct: 95.3,
+      avg_cost_per_request: total ? 0.00012 : null,
+      coverage: total ? "complete" : "none",
+      basis: "provider-reported usage",
+    },
+    tiers: total ? [{ tier: "fast", requests: 7, fallbacks: 0, failed: 0 }, { tier: "frontier", requests: 3, fallbacks: 1, failed: 0 }] : [],
+    tier_share: {},
+    latency: latencySummary(total),
+    ...over,
+  };
+}
+
+export function latencySummary(requests: number) {
+  return {
+    requests,
+    gateway_avg_ms: requests ? 900 : null,
+    gateway_p50_ms: requests ? 800 : null,
+    gateway_p95_ms: requests ? 2000 : null,
+    provider_avg_ms: requests ? 850 : null,
+    provider_p95_ms: requests ? 1900 : null,
+    gateway_overhead_avg_ms: requests ? 50 : null,
+    ttft_p50_ms: null,
+    ttft_p95_ms: null,
+    ttft_samples: 0,
+  };
+}
+
+export function latency(requests = 10): LatencyResponse {
+  return { window_hours: 24, summary: latencySummary(requests), bucket_seconds: 3600, series: [] };
 }
