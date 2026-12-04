@@ -1,0 +1,11 @@
+# Runtime dependencies (pinned; verified on CPython 3.14 locally and 3.12 in Docker)
+fastapi==0.165.1
+starlette==1.10.0
+uvicorn[standard]==0.55.0
+httpx==0.29.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+redis==8.2.0
+SQLAlchemy[asyncio]==2.0.58
+asyncpg==0.32.0
+PyYAML==6.0.4

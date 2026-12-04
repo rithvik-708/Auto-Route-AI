@@ -1,0 +1,31 @@
+# Test-owned provider registry: decoupled from the live providers.yaml so retiring an upstream
+# model never breaks the automated suite. Prices mirror the spec's simulated values.
+providers:
+  - model_id: test/fast
+    tier: fast
+    input_price: 0.15
+    output_price: 0.45
+    max_retries: 1
+    timeout_seconds: 5
+    priority: 10
+  - model_id: test/balanced
+    tier: balanced
+    input_price: 0.30
+    output_price: 0.90
+    max_retries: 1
+    timeout_seconds: 5
+    priority: 20
+  - model_id: test/frontier
+    tier: frontier
+    input_price: 3.00
+    output_price: 12.00
+    max_retries: 1
+    timeout_seconds: 5
+    priority: 30
+  - model_id: test/backup
+    tier: backup
+    input_price: env
+    output_price: env
+    max_retries: 1
+    timeout_seconds: 5
+    priority: 40

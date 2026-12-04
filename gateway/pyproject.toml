@@ -1,0 +1,30 @@
+[project]
+name = "llm-inference-gateway"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "redis: requires the docker-compose Redis",
+    "postgres: requires the docker-compose PostgreSQL",
+]
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-include = ["../scripts/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "S", "SIM", "RUF"]
+# RUF001-003: intentional unicode (math symbols, typographic docs). UP047: TypeVar style is fine.
+ignore = ["S101", "S311", "B008", "RUF012", "RUF001", "RUF002", "RUF003", "UP047"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "E501"]
+# Regex vocabulary tables are clearer on one line each.
+"app/core/complexity.py" = ["E501"]

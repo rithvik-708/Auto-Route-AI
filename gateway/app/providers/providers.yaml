@@ -1,0 +1,57 @@
+﻿# Provider registry. Prices are SIMULATED (USD per 1M tokens) for benchmarking only.
+# Model IDs can be overridden per tier via GATEWAY_MODEL_FAST / _BALANCED / _FRONTIER / _BACKUP.
+# Backup prices come from GATEWAY_BACKUP_INPUT_PRICE / GATEWAY_BACKUP_OUTPUT_PRICE when set to "env".
+providers:
+  - model_id: nvidia/nemotron-3.5-lightning-30b-a3b
+    tier: fast
+    input_price: 0.15
+    output_price: 0.45
+    max_retries: 1
+    timeout_seconds: 60
+    enabled: true
+    priority: 10
+    supports_streaming: true
+    supports_stream_usage: true
+    drop_params: []
+    extra_body: {}
+
+  # Spec default deepseek-ai/deepseek-v4.1-flash returned HTTP 410 (retired) on 2026-12-04.
+  - model_id: minimaxai/minimax-m3.1-flash
+    tier: balanced
+    input_price: 0.30
+    output_price: 0.90
+    max_retries: 1
+    timeout_seconds: 90
+    enabled: true
+    priority: 20
+    supports_streaming: true
+    supports_stream_usage: true
+    drop_params: []
+    extra_body: {}
+
+  - model_id: nvidia/nemotron-3-ultra-550b-a55b
+    tier: frontier
+    input_price: 3.00
+    output_price: 12.00
+    max_retries: 1
+    timeout_seconds: 120
+    enabled: true
+    priority: 30
+    supports_streaming: true
+    supports_stream_usage: true
+    drop_params: []
+    extra_body: {}
+
+  # Spec default meta/llama-3.3-70b-instruct returned HTTP 410 (retired) on 2026-12-04.
+  - model_id: mistralai/mistral-large-4-1t-a52b
+    tier: backup
+    input_price: env
+    output_price: env
+    max_retries: 1
+    timeout_seconds: 90
+    enabled: true
+    priority: 40
+    supports_streaming: true
+    supports_stream_usage: true
+    drop_params: []
+    extra_body: {}
