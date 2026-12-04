@@ -77,7 +77,10 @@ def breaker_observer(publisher: EventPublisher) -> Callable[[str, str, dict[str,
 
 def create_blocking_redis(url: str) -> Redis:
     # No socket timeout: XREAD/XREADGROUP BLOCK calls legitimately wait longer than 5 s.
-    return Redis.from_url(url, decode_responses=True, socket_connect_timeout=5, health_check_interval=30)
+    # redis-py 8 applies a 5 s socket timeout by default, so disable it explicitly.
+    return Redis.from_url(
+        url, decode_responses=True, socket_timeout=None, socket_connect_timeout=5, health_check_interval=30
+    )
 
 
 def create_app(
