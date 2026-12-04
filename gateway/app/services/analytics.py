@@ -89,6 +89,18 @@ class AnalyticsService:
         )
         total, ok, with_usage, fallbacks, streaming, actual, baseline, savings, tin, tout = row
         actual, baseline, savings = (float(x or 0.0) for x in (actual, baseline, savings))
+        # Shadow-Eval overhead: judge calls made in the same window (judge tokens x the judge
+        # model's simulated price). Evaluations whose judge usage was not reported are counted.
+        evals, judged_with_cost, judge_cost = await self._one(
+            select(
+                func.count(),
+                func.count(SE.judge_cost),
+                func.sum(SE.judge_cost),
+            ).where(SE.created_at >= _since(hours), SE.evaluation_status == "completed")
+        )
+        judge_cost = float(judge_cost or 0.0)
+        net_cost = actual + judge_cost
+        net_savings = baseline - net_cost
         coverage = "none" if with_usage == 0 else ("complete" if with_usage == ok else "partial")
         return {
             "window_hours": hours,
@@ -111,6 +123,15 @@ class AnalyticsService:
                 # Cost figures cover only requests with provider-reported usage.
                 "coverage": coverage,
                 "basis": "provider_reported_usage",
+                # Net accounting: Net Cost = user inference + Shadow-Eval judge cost;
+                # Net Savings = all-frontier baseline - Net Cost.
+                "shadow_eval_cost": round(judge_cost, 8),
+                "shadow_evaluations": evals,
+                "shadow_evaluations_without_cost": evals - judged_with_cost,
+                "net_cost": round(net_cost, 8),
+                "net_savings": round(net_savings, 8),
+                "net_savings_pct": round(net_savings / baseline * 100, 2) if baseline > 0 else None,
+                "pricing": "simulated",
             },
         }
 

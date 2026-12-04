@@ -20,6 +20,7 @@ override provider health. The decision policy is a pluggable ``AdaptationPolicy`
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 import time
@@ -36,6 +37,7 @@ from app.shadow_eval.repository import EvaluationRepository, ThresholdChange, Wi
 
 logger = logging.getLogger("gateway.shadow_eval.adaptation")
 
+LOCK_WAIT_SECONDS = 2.0
 LOCK_KEY = "gateway:routing:adapt_lock"
 _RELEASE = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
@@ -174,8 +176,14 @@ class ThresholdController:
 
     async def maybe_adjust(self) -> AdjustmentOutcome:
         token = secrets.token_hex(8)
-        if not await self._redis.set(LOCK_KEY, token, nx=True, px=self._lock_ttl_ms):
-            return AdjustmentOutcome(False, "Another adjustment is in progress")
+        # Evaluations often finish together. Wait briefly for a concurrent check instead of
+        # skipping: the window it saw may not have included this evaluation. The CAS below still
+        # guarantees a single update per window.
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while not await self._redis.set(LOCK_KEY, token, nx=True, px=self._lock_ttl_ms):
+            if time.monotonic() >= deadline:
+                return AdjustmentOutcome(False, "Another adjustment is in progress")
+            await asyncio.sleep(0.05)
         try:
             return await self._adjust()
         finally:

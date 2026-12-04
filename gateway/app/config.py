@@ -22,12 +22,18 @@ ENV_FILES = (REPO_ROOT / ".env", GATEWAY_DIR / ".env")
 DEFAULT_PROVIDERS_FILE = Path(__file__).resolve().parent / "providers" / "providers.yaml"
 
 
+class ConfigurationError(RuntimeError):
+    """Startup configuration is missing or unsafe."""
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=ENV_FILES,
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        # Validation errors must never echo input values: they include API keys and tokens.
+        hide_input_in_errors=True,
     )
 
     # --- Application --------------------------------------------------------------------
@@ -216,9 +222,16 @@ class Settings(BaseSettings):
             raise ValueError("ROUTING_THRESHOLD_MIN must not exceed ROUTING_THRESHOLD_MAX")
         if self.shadow_eval_retry_base_delay_seconds > self.shadow_eval_retry_max_delay_seconds:
             raise ValueError("SHADOW_EVAL_RETRY_BASE_DELAY_SECONDS must not exceed the max delay")
-        if self.is_production and (problems := self.production_problems()):
-            raise ValueError("Unsafe production configuration (APP_ENV=production): " + "; ".join(problems))
         return self
+
+    def check_startup(self) -> None:
+        """Refuse to start an unsafe production deployment.
+
+        Deliberately not a pydantic validator: pydantic's error text echoes the input values,
+        which would print secrets into the deploy log. This names settings, never values.
+        """
+        if self.is_production and (problems := self.production_problems()):
+            raise ConfigurationError("Unsafe production configuration (APP_ENV=production): " + "; ".join(problems))
 
     @property
     def model_overrides(self) -> dict[str, str]:

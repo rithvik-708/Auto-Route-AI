@@ -88,6 +88,11 @@ class JudgeResult:
     verdict: JudgeVerdict
     latency_ms: float
     calls: int
+    # Summed over every judge call for this evaluation (incl. a repair re-ask). None when any
+    # call came back without provider-reported usage: unknown, never guessed.
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost: float | None = None
 
 
 class Judge:
@@ -118,6 +123,8 @@ class Judge:
         messages = build_messages(job)
         started = self._clock()
         calls = 0
+        tokens_in: int | None = 0
+        tokens_out: int | None = 0
         for attempt in range(self._malformed_retries + 1):
             payload = {"messages": messages, "temperature": 0.0, "max_tokens": self._max_tokens, "stream": False}
             calls += 1
@@ -126,6 +133,12 @@ class Judge:
                     response = await self._provider.chat(payload)
             except TimeoutError as exc:
                 raise JudgeTimeoutError(f"Judge did not answer within {self._timeout:.0f}s") from exc
+            usage = getattr(response, "usage", None)
+            if usage is None or tokens_in is None or tokens_out is None:
+                tokens_in = tokens_out = None
+            else:
+                tokens_in += usage.prompt_tokens
+                tokens_out += usage.completion_tokens
             try:
                 verdict = extract_verdict(response_text(response.body))
             except JudgeOutputError as exc:
@@ -138,5 +151,8 @@ class Judge:
                 # Re-ask without echoing the (untrusted, possibly huge) bad output back.
                 messages = [*messages, {"role": "user", "content": REPAIR_INSTRUCTION}]
                 continue
-            return JudgeResult(verdict, (self._clock() - started) * 1000, calls)
+            cost = None
+            if tokens_in is not None and tokens_out is not None:
+                cost = round(sum(self._provider.config.price.cost(tokens_in, tokens_out)), 10)
+            return JudgeResult(verdict, (self._clock() - started) * 1000, calls, tokens_in, tokens_out, cost)
         raise JudgeOutputError("Judge output rejected")  # pragma: no cover - loop always returns or raises

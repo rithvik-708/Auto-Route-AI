@@ -106,6 +106,34 @@ async def test_costs_are_computed_from_persisted_usage(engine: AsyncEngine, anal
     assert costs["savings_pct"] == pytest.approx(0.0288 / 0.045 * 100, rel=1e-3)
     assert costs["avg_cost_per_request"] == pytest.approx((0.0012 + 0.015) / 3)
     assert costs["coverage"] == "partial"
+    # No evaluations yet: net cost equals inference cost.
+    assert costs["shadow_eval_cost"] == 0 and costs["net_cost"] == pytest.approx(costs["actual_cost"])
+    assert costs["pricing"] == "simulated"
+
+
+async def test_net_cost_includes_shadow_eval_judge_cost(engine: AsyncEngine, analytics: AnalyticsService) -> None:
+    await insert_rows(engine, [row(), row()])  # actual 0.0012, baseline 0.030
+    repo = PostgresEvaluationRepository(create_sessionmaker(engine))
+
+    def ev(cost: float | None, status: EvaluationStatus = EvaluationStatus.COMPLETED) -> EvaluationRecord:
+        return EvaluationRecord(
+            request_id=str(uuid.uuid4()),
+            candidate_model="test/fast",
+            candidate_tier="fast",
+            judge_model="test/frontier",
+            overall_score=4 if status is EvaluationStatus.COMPLETED else None,
+            evaluation_status=status,
+            judge_cost=cost,
+        )
+
+    for record in (ev(0.002), ev(0.003), ev(None), ev(None, EvaluationStatus.FAILED)):
+        await repo.save_evaluation(record)
+    costs = (await analytics.costs(24))["costs"]
+    assert costs["shadow_eval_cost"] == pytest.approx(0.005)
+    assert costs["shadow_evaluations"] == 3 and costs["shadow_evaluations_without_cost"] == 1
+    assert costs["net_cost"] == pytest.approx(0.0012 + 0.005)
+    assert costs["net_savings"] == pytest.approx(0.030 - 0.0062)
+    assert costs["net_savings_pct"] == pytest.approx((0.030 - 0.0062) / 0.030 * 100, rel=1e-3)
 
 
 async def test_empty_window_is_well_defined(analytics: AnalyticsService) -> None:

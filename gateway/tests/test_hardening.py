@@ -9,9 +9,9 @@ from typing import Any
 import httpx
 import pytest
 from asgi_lifespan import LifespanManager
-from pydantic import ValidationError
 from redis.asyncio import Redis
 
+from app.config import ConfigurationError
 from app.db.session import normalize_database_url
 from app.main import create_app
 from app.services.telemetry import MemoryTelemetrySink
@@ -35,6 +35,7 @@ PROD_OK: dict[str, Any] = {
 # ----------------------------------------------------------------------------- configuration
 def test_production_config_accepts_complete_settings() -> None:
     s = make_settings(**PROD_OK)
+    s.check_startup()
     assert s.is_production and not s.schema_auto_create
 
 
@@ -50,12 +51,16 @@ def test_production_config_accepts_complete_settings() -> None:
     ],
 )
 def test_production_config_fails_clearly(override: dict[str, Any], message: str) -> None:
-    with pytest.raises(ValidationError) as exc:
-        make_settings(**{**PROD_OK, **override})
+    settings = make_settings(**{**PROD_OK, **override})
+    with pytest.raises(ConfigurationError) as exc:
+        settings.check_startup()
+    with pytest.raises(ConfigurationError):
+        create_app(settings)  # the app factory (web and worker) refuses to build
     text = str(exc.value)
     assert message in text
-    # The error names the setting, never its value.
-    assert "client-key-1" not in text and "a" * 32 not in text
+    # The error names the setting, never any value.
+    for secret in ("client-key-1", "a" * 32, "nvapi-x", ":pw@"):
+        assert secret not in text
 
 
 def test_development_defaults_keep_create_all() -> None:
@@ -182,3 +187,9 @@ async def test_queue_endpoint_reports_worker_from_redis(redis: Redis) -> None:
         assert cfg["worker_running"] is True
         ready = (await c.get("/health/ready")).json()
         assert ready["checks"]["shadow_eval_workers"]["live"] == 1
+
+
+def test_settings_validation_errors_hide_secret_inputs() -> None:
+    with pytest.raises(ValueError) as exc:
+        make_settings(routing_threshold_min=0.9, routing_threshold_max=0.1, gateway_admin_token="s3cr3t-token-value")
+    assert "s3cr3t-token-value" not in str(exc.value) and "nvapi-test-key" not in str(exc.value)

@@ -123,6 +123,9 @@ class Evaluator:
             latency_ms=result.latency_ms,
             queue_wait_ms=wait_ms,
             store_payloads=self._store_payloads,
+            judge_input_tokens=result.input_tokens,
+            judge_output_tokens=result.output_tokens,
+            judge_cost=result.cost,
         )
         if not await self._persist(record):
             return ProcessResult(JobOutcome.KEEP, "persist_failed")

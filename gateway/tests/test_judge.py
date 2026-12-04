@@ -176,3 +176,22 @@ def test_untrusted_content_is_fenced_with_nonce() -> None:
     assert start < user.index(attack) < end
     # A fresh nonce is generated per call.
     assert build_messages(job())[1]["content"] != build_messages(job())[1]["content"]
+
+
+# ----------------------------------------------------------------------------- judge cost (Day 3)
+async def test_judge_cost_sums_all_calls_including_repair() -> None:
+    provider = ScriptedJudgeProvider(["not json", json.dumps(VALID)])
+    result = await Judge(provider, max_tokens=256, timeout_seconds=5, malformed_retries=1).evaluate(job())
+    # Two calls x Usage(10, 10) at the frontier test price ($3 in / $12 out per 1M tokens).
+    assert (result.input_tokens, result.output_tokens) == (20, 20)
+    assert result.cost == pytest.approx((20 * 3.0 + 20 * 12.0) / 1_000_000)
+
+
+async def test_judge_cost_unknown_when_usage_missing() -> None:
+    class NoUsage(ScriptedJudgeProvider):
+        async def chat(self, payload: dict[str, Any]) -> ProviderResponse:
+            r = await super().chat(payload)
+            return ProviderResponse(r.body, r.latency_ms, None)
+
+    result = await Judge(NoUsage([json.dumps(VALID)]), max_tokens=256, timeout_seconds=5).evaluate(job())
+    assert result.input_tokens is None and result.cost is None

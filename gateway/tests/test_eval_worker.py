@@ -99,6 +99,7 @@ async def test_successful_evaluation_is_persisted_then_acked(redis: Redis) -> No
     assert rec.evaluation_status is EvaluationStatus.COMPLETED and rec.judge_model == "test/frontier"
     assert rec.prompt_text is None and rec.candidate_text is None  # payload storage off by default
     assert rec.queue_wait_ms is not None and rec.evaluation_latency_ms is not None
+    assert rec.judge_input_tokens == 10 and rec.judge_output_tokens == 10 and rec.judge_cost is not None
     assert await redis.xlen(JOBS_KEY) == 0
     assert rig.evaluator.metrics.completed == 1
 

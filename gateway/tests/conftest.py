@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.config import Settings
 from app.core.exceptions import ProviderError
-from app.db.models import InferenceRequest, RoutingThresholdHistory, ShadowEvaluation
+from app.db.models import Base, InferenceRequest, RoutingThresholdHistory, ShadowEvaluation
 from app.db.session import create_engine, init_schema, ping
 from app.providers.base import ProviderConfig, ProviderResponse, SSEEvent, Tier, Usage
 
@@ -35,6 +35,7 @@ TEST_DATABASE_URL = os.environ.get(
 )
 FAKE_BASE_URL = "https://nim.test/v1"
 ADMIN_TOKEN = "test-admin-token"
+_schema_reset = False  # the engine fixture rebuilds the test schema once per run
 
 FAST, BALANCED, FRONTIER, BACKUP = "test/fast", "test/balanced", "test/frontier", "test/backup"
 
@@ -124,6 +125,12 @@ async def engine() -> AsyncIterator[AsyncEngine]:
     except Exception as exc:
         await eng.dispose()
         unavailable(f"PostgreSQL unavailable at test database: {type(exc).__name__}")
+    global _schema_reset
+    if not _schema_reset:
+        # The test DB may predate new columns (create_all never alters tables): rebuild it once.
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        _schema_reset = True
     await init_schema(eng)
     async with eng.begin() as conn:
         for table in (InferenceRequest, ShadowEvaluation, RoutingThresholdHistory):

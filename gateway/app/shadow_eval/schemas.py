@@ -85,6 +85,9 @@ class EvaluationRecord(BaseModel):
     attempts: int = 1
     prompt_text: str | None = None
     candidate_text: str | None = None
+    judge_input_tokens: int | None = None
+    judge_output_tokens: int | None = None
+    judge_cost: float | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @classmethod
@@ -97,6 +100,9 @@ class EvaluationRecord(BaseModel):
         latency_ms: float,
         queue_wait_ms: float | None,
         store_payloads: bool,
+        judge_input_tokens: int | None = None,
+        judge_output_tokens: int | None = None,
+        judge_cost: float | None = None,
     ) -> EvaluationRecord:
         d = verdict.dimensions
         return cls(
@@ -119,6 +125,9 @@ class EvaluationRecord(BaseModel):
             attempts=job.attempt,
             prompt_text=job.prompt if store_payloads else None,
             candidate_text=job.candidate_response if store_payloads else None,
+            judge_input_tokens=judge_input_tokens,
+            judge_output_tokens=judge_output_tokens,
+            judge_cost=judge_cost,
         )
 
     @classmethod

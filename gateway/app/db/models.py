@@ -97,6 +97,11 @@ class ShadowEvaluation(Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     prompt_text: Mapped[str | None] = mapped_column(Text)
     candidate_text: Mapped[str | None] = mapped_column(Text)
+    # Judge cost (Day 3, migration 0002): provider-reported tokens over all judge calls for this
+    # evaluation x the judge model's simulated price. NULL when the provider reported no usage.
+    judge_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    judge_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    judge_cost: Mapped[float | None] = mapped_column(Double)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (

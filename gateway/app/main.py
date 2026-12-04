@@ -99,6 +99,7 @@ def create_app(
     PostgreSQL is configured, evaluations are kept in memory and analytics endpoints return 503.
     """
     settings = settings or get_settings()
+    settings.check_startup()
     configure_logging(settings.log_level)
 
     @asynccontextmanager
