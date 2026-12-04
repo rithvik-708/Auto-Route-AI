@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +30,10 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
+    # --- Application --------------------------------------------------------------------
+    # "production" turns on strict startup validation (see production_problems()).
+    app_env: Literal["development", "production"] = "development"
+
     # --- NVIDIA NIM ---------------------------------------------------------------------
     nvidia_nim_api_key: SecretStr = SecretStr("")
     nvidia_nim_base_url: str = "https://integrate.api.nvidia.com/v1"
@@ -45,6 +51,12 @@ class Settings(BaseSettings):
     # --- Infrastructure -----------------------------------------------------------------
     redis_url: str = "redis://localhost:6379/0"
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5433/gateway"
+    # SQLAlchemy pool per process. Keep (pool + overflow) x processes under the database's limit.
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    db_max_overflow: int = Field(default=5, ge=0, le=100)
+    # Create tables with metadata.create_all at startup. Default: on in development, off in
+    # production, where `alembic upgrade head` runs as the deploy step instead.
+    database_auto_create: bool | None = None
 
     # --- Routing ------------------------------------------------------------------------
     gateway_default_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
@@ -132,6 +144,12 @@ class Settings(BaseSettings):
     gateway_cors_origins: str = ""  # comma-separated; empty = no cross-origin access
     gateway_admin_rate_limit_per_min: int = Field(default=60, ge=1)
 
+    # --- Request limits ---------------------------------------------------------------
+    request_timeout_seconds: float = Field(default=60.0, gt=0, le=600)  # upstream read timeout
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=50 * 1_048_576)
+    # Per-client fixed-window limit on /v1 (keyed by API key, else client IP). 0 = off.
+    gateway_rate_limit_per_min: int = Field(default=0, ge=0)
+
     # --- HTTP client --------------------------------------------------------------------
     http_max_connections: int = 100
     http_max_keepalive_connections: int = 20
@@ -149,6 +167,34 @@ class Settings(BaseSettings):
     def api_keys(self) -> frozenset[str]:
         raw = self.gateway_api_keys.get_secret_value()
         return frozenset(k.strip() for k in raw.split(",") if k.strip())
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    @property
+    def schema_auto_create(self) -> bool:
+        if self.database_auto_create is not None:
+            return self.database_auto_create
+        return not self.is_production
+
+    def production_problems(self) -> list[str]:
+        """Configuration that is unsafe for a public deployment (names only, never values)."""
+        problems: list[str] = []
+        if not self.nvidia_nim_api_key.get_secret_value():
+            problems.append("NVIDIA_NIM_API_KEY is empty")
+        token = self.gateway_admin_token.get_secret_value()
+        if len(token) < 24:
+            problems.append("GATEWAY_ADMIN_TOKEN must be set to a random value of at least 24 characters")
+        if not self.api_keys:
+            problems.append("GATEWAY_API_KEYS is empty: /v1 would be open to anyone and spend your NIM quota")
+        for name, url in (("REDIS_URL", self.redis_url), ("DATABASE_URL", self.database_url)):
+            host = (urlsplit(url).hostname or "").lower()
+            if host in {"", "localhost", "127.0.0.1", "::1"}:
+                problems.append(f"{name} points at localhost")
+        if "*" in self.cors_origins:
+            problems.append("GATEWAY_CORS_ORIGINS must list explicit origins, not '*'")
+        return problems
 
     @property
     def initial_threshold(self) -> float:
@@ -170,6 +216,8 @@ class Settings(BaseSettings):
             raise ValueError("ROUTING_THRESHOLD_MIN must not exceed ROUTING_THRESHOLD_MAX")
         if self.shadow_eval_retry_base_delay_seconds > self.shadow_eval_retry_max_delay_seconds:
             raise ValueError("SHADOW_EVAL_RETRY_BASE_DELAY_SECONDS must not exceed the max delay")
+        if self.is_production and (problems := self.production_problems()):
+            raise ValueError("Unsafe production configuration (APP_ENV=production): " + "; ".join(problems))
         return self
 
     @property

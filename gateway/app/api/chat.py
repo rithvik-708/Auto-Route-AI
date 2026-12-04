@@ -10,12 +10,12 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Send
 
-from app.dependencies import get_container, get_inference, require_client_auth
+from app.dependencies import client_rate_limit, get_container, get_inference, require_client_auth
 from app.middleware.request_id import get_request_id
 from app.schemas.openai import ChatCompletionRequest, ModelCard
 from app.services.inference import InferenceService
 
-router = APIRouter(tags=["openai"], dependencies=[Depends(require_client_auth)])
+router = APIRouter(tags=["openai"], dependencies=[Depends(require_client_auth), Depends(client_rate_limit)])
 
 
 class GatewayStreamingResponse(StreamingResponse):

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from app.core.exceptions import GatewayError
 from app.dependencies import Container, admin_rate_limit, get_analytics, get_container, require_admin
 from app.schemas.dashboard import Page, ShadowEvalConfigOut, ShadowEvalConfigUpdate
+from app.shadow_eval.heartbeat import live_workers, summarize
 
 router = APIRouter(prefix="/admin", tags=["shadow-eval"], dependencies=[Depends(require_admin)])
 
@@ -73,7 +74,8 @@ async def _queue_stats(c: Container, *, include_dead: bool = False) -> dict[str,
     if c.eval_queue is None:
         return {"available": False}
     stats: dict[str, Any] = {"available": True, **await c.eval_queue.stats()}
-    stats["worker"] = c.eval_worker.stats() if c.eval_worker is not None else {"running": False}
+    # Workers may run in another process: report the live heartbeats in Redis.
+    stats["worker"] = summarize(await live_workers(c.redis))
     stats["dispatcher"] = c.dispatcher.stats() if c.dispatcher is not None else None
     if c.dispatcher is not None:
         values = sorted(c.dispatcher.insertion_ms)
@@ -100,18 +102,20 @@ async def _config_out(c: Container) -> ShadowEvalConfigOut:
     runtime = await c.shadow_config.get(force=True)
     s = c.settings
     has_overrides = bool(await c.redis.exists("gateway:shadow_eval:config"))
+    workers = await live_workers(c.redis)
     return ShadowEvalConfigOut(
         enabled=runtime.enabled,
         sample_rate=runtime.sample_rate,
         paused=runtime.paused,
         eligible_tiers=sorted(c.shadow_config.tiers),
         worker_concurrency=s.shadow_eval_max_concurrency,
-        worker_running=bool(c.eval_worker and c.eval_worker.running),
+        worker_running=bool(workers),
         queue_capacity=s.shadow_eval_queue_max_size,
         max_attempts=s.shadow_eval_max_attempts,
         store_payloads=s.shadow_eval_store_payloads,
         retention_days=s.shadow_eval_retention_days,
-        judge_model=c.eval_worker.evaluator.judge.model_id if c.eval_worker else None,
+        judge_model=(workers[0].get("judge_model") if workers else None)
+        or (c.eval_worker.evaluator.judge.model_id if c.eval_worker else None),
         min_requests_for_estimate=s.shadow_eval_min_requests,
         source="redis" if has_overrides else "defaults",
     )

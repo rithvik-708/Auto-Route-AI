@@ -19,9 +19,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.shadow_eval.evaluator import Evaluator, JobOutcome
+from app.shadow_eval.heartbeat import HEARTBEAT_INTERVAL_SECONDS, clear_heartbeat, write_heartbeat
 from app.shadow_eval.queue import EvalQueue, QueuedJob
 from app.shadow_eval.repository import EvaluationRepository
 from app.shadow_eval.runtime import ShadowEvalConfigStore
@@ -53,8 +55,13 @@ class ShadowEvalWorker:
         maintenance_interval: float = 1.0,
         shutdown_timeout: float = 15.0,
         clock: Callable[[], float] = time.time,
+        heartbeat_redis: Redis | None = None,
+        heartbeat_interval: float = HEARTBEAT_INTERVAL_SECONDS,
     ) -> None:
         self._queue = queue
+        self._heartbeat_redis = heartbeat_redis
+        self._heartbeat_interval = heartbeat_interval
+        self._last_heartbeat = 0.0
         self.evaluator = evaluator
         self._config = config_store
         self._repo = repository
@@ -82,6 +89,8 @@ class ShadowEvalWorker:
         for i in range(self.concurrency):
             self._tasks.append(asyncio.create_task(self._consume(f"{self._name}-{i}"), name=f"shadow-eval-{i}"))
         self._tasks.append(asyncio.create_task(self._maintenance(), name="shadow-eval-maintenance"))
+        with contextlib.suppress(RedisError, OSError):
+            await self._heartbeat_if_due()
         logger.info("shadow_eval_worker_started", extra={"concurrency": self.concurrency})
 
     async def stop(self) -> None:
@@ -95,15 +104,23 @@ class ShadowEvalWorker:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._tasks.clear()
+        if self._heartbeat_redis is not None:
+            with contextlib.suppress(RedisError, OSError):
+                await clear_heartbeat(self._heartbeat_redis, self._name)
         logger.info("shadow_eval_worker_stopped", extra={"cancelled": len(pending)})
 
     @property
     def running(self) -> bool:
         return bool(self._tasks) and not self._stopping.is_set()
 
+    @property
+    def name(self) -> str:
+        return self._name
+
     def stats(self) -> dict[str, Any]:
         return {
             "running": self.running,
+            "judge_model": self.evaluator.judge.model_id,
             "concurrency": self.concurrency,
             "busy": self._busy,
             "max_attempts": self.max_attempts,
@@ -131,6 +148,7 @@ class ShadowEvalWorker:
         while not self._stopping.is_set():
             try:
                 await self.run_maintenance(consumer)
+                await self._heartbeat_if_due()
             except (RedisError, OSError) as exc:
                 logger.warning("shadow_eval_maintenance_error", extra={"error_type": type(exc).__name__})
             await self._sleep(self._maintenance_interval)
@@ -141,6 +159,15 @@ class ShadowEvalWorker:
             for q in await self._queue.claim_stale(consumer, min_idle_ms=self._visibility_ms):
                 await self.handle(q)
         await self._purge_if_due()
+
+    async def _heartbeat_if_due(self) -> None:
+        if self._heartbeat_redis is None:
+            return
+        now = time.time()
+        if now - self._last_heartbeat < self._heartbeat_interval:
+            return
+        await write_heartbeat(self._heartbeat_redis, self._name, self.stats(), now=now)
+        self._last_heartbeat = now
 
     async def _sleep(self, seconds: float) -> None:
         with contextlib.suppress(TimeoutError):

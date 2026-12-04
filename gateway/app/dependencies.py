@@ -7,6 +7,7 @@ build the app with substitutes (in-memory telemetry, a fixed clock, a test Redis
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import time
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from typing import Any
 import httpx
 from fastapi import Request
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config import Settings
@@ -99,6 +101,38 @@ async def admin_rate_limit(request: Request) -> None:
     count, _ = await pipe.execute()
     if int(count) > c.settings.gateway_admin_rate_limit_per_min:
         raise AdminRateLimitedError("Too many admin changes; try again in a minute")
+
+
+class ClientRateLimitedError(GatewayError):
+    http_status = 429
+    error_type = "rate_limit_error"
+    code = "rate_limit_exceeded"
+
+
+async def client_rate_limit(request: Request) -> None:
+    """Per-client fixed-window limit on /v1 (GATEWAY_RATE_LIMIT_PER_MIN, 0 = off).
+
+    Keyed by a hash of the bearer key when one is sent, else by client IP, and shared across
+    instances through Redis. If Redis is unreachable the request is allowed (fail open): the
+    limit protects the NIM quota, and inference already depends on Redis for routing anyway.
+    """
+    c = get_container(request)
+    limit = c.settings.gateway_rate_limit_per_min
+    if limit <= 0:
+        return
+    auth = request.headers.get("authorization", "")
+    ident = auth.partition(" ")[2] or (request.client.host if request.client else "unknown")
+    digest = hashlib.sha256(ident.encode()).hexdigest()[:16]
+    key = f"gateway:v1:ratelimit:{digest}:{int(time.time() // 60)}"
+    try:
+        pipe = c.redis.pipeline(transaction=True)
+        pipe.incr(key)
+        pipe.expire(key, 120)
+        count, _ = await pipe.execute()
+    except (RedisError, OSError):
+        return
+    if int(count) > limit:
+        raise ClientRateLimitedError(f"Rate limit of {limit} requests per minute exceeded; retry shortly")
 
 
 def get_inference(request: Request) -> InferenceService:

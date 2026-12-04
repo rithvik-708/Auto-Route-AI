@@ -8,9 +8,11 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
 
 from app.db.session import ping as db_ping
 from app.dependencies import Container, get_container
+from app.shadow_eval.heartbeat import live_workers
 
 router = APIRouter(tags=["health"])
 
@@ -82,11 +84,17 @@ async def ready(request: Request) -> JSONResponse:
     checks["telemetry"] = container.telemetry.stats()
     if container.events is not None:
         checks["events"] = container.events.stats()
-    if container.eval_worker is not None:
-        checks["shadow_eval_worker"] = {
-            "running": container.eval_worker.running,
-            "concurrency": container.eval_worker.concurrency,
+    # Shadow-Eval workers report heartbeats in Redis (they may be a separate service). Not required
+    # for readiness: inference keeps working without evaluation.
+    try:
+        workers = await live_workers(container.redis)
+        checks["shadow_eval_workers"] = {
+            "live": len(workers),
+            "concurrency": sum(int(w.get("concurrency") or 0) for w in workers),
+            "in_process": bool(container.eval_worker and container.eval_worker.running),
         }
+    except (RedisError, OSError):
+        checks["shadow_eval_workers"] = {"live": None, "status": "unknown"}
     checks["providers_registered"] = len(container.registry)
     required = ["redis"] + (["postgres"] if container.db_engine is not None else [])
     ok = all(checks[name]["status"] == "ok" for name in required)

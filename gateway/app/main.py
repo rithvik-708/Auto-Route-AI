@@ -20,9 +20,10 @@ from app.config import Settings, get_settings
 from app.core.complexity import ComplexityClassifier, HeuristicComplexityClassifier
 from app.core.exceptions import GatewayError
 from app.core.fallback import FallbackExecutor
-from app.db.session import create_engine, create_sessionmaker, init_schema, ping
+from app.db.session import check_migrations, create_engine, create_sessionmaker, init_schema, ping
 from app.dependencies import Container
 from app.logging_config import configure_logging
+from app.middleware.body_limit import BodySizeLimitMiddleware
 from app.middleware.logging import AccessLogMiddleware
 from app.middleware.request_id import RequestIDMiddleware
 from app.providers.base import InferenceProvider, ProviderConfig
@@ -117,7 +118,7 @@ def create_app(
                 max_connections=settings.http_max_connections,
                 max_keepalive_connections=settings.http_max_keepalive_connections,
             ),
-            timeout=httpx.Timeout(60.0, connect=10.0),
+            timeout=httpx.Timeout(settings.request_timeout_seconds, connect=10.0),
         )
         engine = None
         sink = telemetry_sink
@@ -125,9 +126,14 @@ def create_app(
             await redis.ping()
             logger.info("redis_connected")
             if sink is None:
-                engine = create_engine(settings.database_url)
+                engine = create_engine(
+                    settings.database_url, pool_size=settings.db_pool_size, max_overflow=settings.db_max_overflow
+                )
                 await ping(engine)
-                await init_schema(engine)
+                if settings.schema_auto_create:
+                    await init_schema(engine)
+                else:
+                    await check_migrations(engine)
                 logger.info("postgres_connected")
                 sink = PostgresTelemetrySink(
                     create_sessionmaker(engine),
@@ -220,6 +226,7 @@ def create_app(
                 retry_max_delay=settings.shadow_eval_retry_max_delay_seconds,
                 visibility_timeout_seconds=settings.shadow_eval_visibility_timeout_seconds,
                 retention_days=settings.shadow_eval_retention_days,
+                heartbeat_redis=redis,
             )
             if settings.shadow_eval_worker_enabled:
                 await worker.start()
@@ -299,6 +306,7 @@ def create_app(
             allow_headers=["Content-Type", "X-Admin-Token", "Authorization", "Last-Event-ID"],
             max_age=600,
         )
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     app.add_middleware(AccessLogMiddleware)
     app.add_middleware(RequestIDMiddleware)  # outermost: request ID exists for all logs
 
