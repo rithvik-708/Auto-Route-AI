@@ -142,6 +142,35 @@ async def test_response_is_returned_without_waiting_for_judge(
     assert "HTTP is a protocol." in judged and "What is HTTP?" in judged
 
 
+async def test_shadow_eval_failures_never_reach_the_client(
+    client: httpx.AsyncClient, upstream: Upstream, repo: MemoryEvaluationRepository
+) -> None:
+    """Enqueue failures (Redis down, unexpected bugs) are counted; requests succeed and the
+    dispatcher keeps running for later candidates."""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    container = client.app_state.container  # type: ignore[attr-defined]
+    queue = container.eval_queue
+    real_enqueue = queue.enqueue
+    failures: list[Exception] = [RedisConnectionError("redis down"), ValueError("unexpected bug")]
+
+    async def flaky_enqueue(job: Any) -> Any:
+        if failures:
+            raise failures.pop(0)
+        return await real_enqueue(job)
+
+    queue.enqueue = flaky_enqueue
+    try:
+        for _ in range(3):
+            r = await client.post("/v1/chat/completions", json={"model": "auto", "messages": SIMPLE})
+            assert r.status_code == 200 and r.headers["x-gateway-tier"] == "fast"
+            await container.dispatcher.drain()
+    finally:
+        queue.enqueue = real_enqueue
+    assert container.dispatcher.errors == 2
+    await wait_for(lambda: len(repo.evaluations) == 1)  # the third request was still evaluated
+
+
 async def test_stream_is_evaluated_only_after_completion(
     client: httpx.AsyncClient, upstream: Upstream, repo: MemoryEvaluationRepository
 ) -> None:

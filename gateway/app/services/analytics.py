@@ -440,6 +440,10 @@ class AnalyticsService:
             "status": e.evaluation_status,
             "error_type": e.error_type,
             "attempts": e.attempts,
+            # Simulated judge cost (None when the provider reported no usage: unknown, not zero).
+            "judge_input_tokens": e.judge_input_tokens,
+            "judge_output_tokens": e.judge_output_tokens,
+            "judge_cost": e.judge_cost,
             "created_at": _iso(e.created_at),
         }
         if include_text:

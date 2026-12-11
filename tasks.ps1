@@ -50,8 +50,8 @@ switch ($Target) {
         Assert-Venv
         Push-Location $Gateway
         try {
-            & $Python -m ruff check app tests ..\scripts; $a = $LASTEXITCODE
-            & $Python -m ruff format --check app tests ..\scripts; $b = $LASTEXITCODE
+            & $Python -m ruff check app tests ..\scripts ..\benchmarks; $a = $LASTEXITCODE
+            & $Python -m ruff format --check app tests ..\scripts ..\benchmarks; $b = $LASTEXITCODE
         }
         finally { Pop-Location }
         exit [Math]::Max($a, $b)
@@ -59,7 +59,7 @@ switch ($Target) {
     "format" {
         Assert-Venv
         Push-Location $Gateway
-        try { & $Python -m ruff check --fix app tests ..\scripts; & $Python -m ruff format app tests ..\scripts }
+        try { & $Python -m ruff check --fix app tests ..\scripts ..\benchmarks; & $Python -m ruff format app tests ..\scripts ..\benchmarks }
         finally { Pop-Location }
     }
     "docker-up" {

@@ -1,0 +1,103 @@
+{
+  "runs": [
+    {
+      "configs": [
+        "all-frontier",
+        "static-routing",
+        "adaptive-routing",
+        "reliability",
+        "quality"
+      ],
+      "started_at": "2026-12-05T08:35:01+00:00",
+      "target": "http://127.0.0.1:8010",
+      "git_commit": "2cf8752",
+      "client": {
+        "python": "3.14.6",
+        "platform": "Windows-11-10.0.26300-SP0"
+      },
+      "args": {
+        "config": "all",
+        "base_url": "http://127.0.0.1:8010",
+        "dataset": "C:\\Coding Stuff\\Auto-Route-AI\\benchmarks\\dataset.jsonl",
+        "limit": null,
+        "repetitions": 1,
+        "concurrency": 2,
+        "rpm": 20.0,
+        "interval": null,
+        "output_dir": "C:\\Coding Stuff\\Auto-Route-AI\\benchmarks\\results",
+        "run_dir": null,
+        "max_tokens": 1024,
+        "temperature": null,
+        "request_timeout": 240.0,
+        "threshold": 0.55,
+        "adaptive_sample_rate": 0.5,
+        "eval_drain_timeout": 900.0,
+        "ttft_samples": 5,
+        "quality_subset": 20,
+        "reliability_requests": 8,
+        "chaos_duration": 300,
+        "recovery_timeout": 120.0,
+        "recovery_probe_interval": 5.0
+      },
+      "dataset_size": 50,
+      "providers": [
+        {
+          "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+          "tier": "fast",
+          "simulated_price_per_m": {
+            "input": 0.15,
+            "output": 0.45
+          }
+        },
+        {
+          "model": "minimaxai/minimax-m3.1-flash",
+          "tier": "balanced",
+          "simulated_price_per_m": {
+            "input": 0.3,
+            "output": 0.9
+          }
+        },
+        {
+          "model": "nvidia/nemotron-3-ultra-550b-a55b",
+          "tier": "frontier",
+          "simulated_price_per_m": {
+            "input": 3.0,
+            "output": 12.0
+          }
+        },
+        {
+          "model": "mistralai/mistral-large-4-1t-a52b",
+          "tier": "backup",
+          "simulated_price_per_m": {
+            "input": 0.6,
+            "output": 0.6
+          }
+        }
+      ],
+      "gateway_routing_at_start": {
+        "mode": "adaptive",
+        "current_threshold": 0.55,
+        "min_evaluations": 5,
+        "window_size": 10,
+        "cooldown_seconds": 30
+      },
+      "shadow_eval_at_start": {
+        "enabled": true,
+        "sample_rate": 0.1,
+        "paused": false,
+        "eligible_tiers": [
+          "fast"
+        ],
+        "worker_concurrency": 2,
+        "worker_running": true,
+        "queue_capacity": 1000,
+        "max_attempts": 4,
+        "store_payloads": false,
+        "retention_days": 30,
+        "judge_model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "min_requests_for_estimate": 20,
+        "source": "redis"
+      }
+    }
+  ]
+}

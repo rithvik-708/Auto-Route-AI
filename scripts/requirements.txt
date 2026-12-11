@@ -1,0 +1,4 @@
+# Client dependencies for scripts/smoke_test.py and benchmarks/run_benchmarks.py
+# (the gateway's own dependencies are in gateway/requirements.txt).
+httpx==0.29.0
+openai==3.63.0

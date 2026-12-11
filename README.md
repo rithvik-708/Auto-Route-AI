@@ -1,355 +1,425 @@
-# LLM Inference Gateway
+# Auto-Route AI: an adaptive, cost-aware LLM inference gateway
 
-An OpenAI-compatible, cost-aware inference gateway in front of NVIDIA NIM. It scores each request's
-complexity locally, routes cheap requests to a fast model and hard ones to a frontier model, and
-fails over automatically when a provider rate-limits, errors or times out. A Redis-backed circuit
-breaker, chaos-injection admin API and PostgreSQL telemetry make the behaviour observable and
-demonstrable.
+An OpenAI-compatible gateway in front of NVIDIA NIM. It sends each request to the cheapest model
+that can handle it, has a frontier model grade a sample of the cheap answers in the background, and
+uses those grades to move the routing threshold. Redis circuit breakers and automatic failover keep
+answers flowing when a model rate-limits or fails, and a live control-room dashboard shows cost,
+quality, latency and reliability as they happen.
 
-**Day 2** adds a quality feedback loop and a control room: a sample of Fast-tier answers is graded
-asynchronously by the frontier model (Shadow-Eval), an adaptive controller moves the routing
-threshold based on those AI-judge scores, every gateway event is streamed over SSE, and a Next.js
-dashboard (`dashboard/`) shows it all on real data. See [Day 2](#day-2--shadow-eval-adaptive-routing-control-room).
+> **Prices are simulated** (USD per 1M tokens) for benchmarking cost-aware routing. They are not
+> NVIDIA billing rates. **Quality scores are judge-estimated** by an LLM, not human-verified.
 
-> **Prices are simulated** (USD per 1M tokens) for benchmarking cost-aware routing; they are not
-> NVIDIA billing rates. Savings = cost on the frontier model − cost on the model actually used,
-> computed only from token usage the provider reports (never estimated).
+**Contents:** [1 Problem](#1-project-introduction) · [2 Features](#2-key-features) ·
+[3 Architecture](#3-architecture) · [4 Stack](#4-technology-stack) · [5 Quick start](#5-quick-start) ·
+[6 Configuration](#6-environment-variables) · [7 API](#7-api-usage) ·
+[8 Adaptive routing](#8-adaptive-routing) · [9 Shadow-Eval](#9-shadow-eval) · [10 Cost model](#10-cost-model) ·
+[11 Dashboard](#11-dashboard) · [12 Benchmarks](#12-benchmark-results) · [13 Deployment](#13-deployment) ·
+[14 Limitations](#14-limitations) · [15 Future work](#15-future-work)
 
-## Architecture
+More docs: [Architecture](docs/ARCHITECTURE.md) · [API reference](docs/API_REFERENCE.md) ·
+[Deployment](docs/DEPLOYMENT.md) · [Security](docs/SECURITY.md) ·
+[Benchmark report](docs/BENCHMARK_REPORT.md) · [Day 3 audit](docs/DAY3_AUDIT.md)
 
-```text
- client (any OpenAI SDK)
-        │  POST /v1/chat/completions   (model=auto | <model id>, stream=true|false)
-        ▼
- ┌──────────────────────────── FastAPI gateway ─────────────────────────────┐
- │ RequestID + access-log middleware (pure ASGI, streaming-safe, JSON logs) │
- │                                                                          │
- │  InferenceService                                                        │
- │   1. ComplexityClassifier ── local heuristic, ~0.05–5 ms, score ∈ [0,1]  │
- │   2. Router ──────────────── threshold (Redis) + breaker health          │
- │        fast intent:     fast → balanced → backup                         │
- │        frontier intent: frontier → balanced → backup                     │
- │   3. FallbackExecutor ───── per candidate: breaker permit → bounded      │
- │        retry (jittered backoff, retryable errors only) → record outcome  │
- │   4. Provider = ChaosAwareProvider( NimProvider )  ← chaos rules (Redis)  │
- │   5. pricing → headers / SSE usage comment → telemetry queue             │
- └──────────┬──────────────────────────────┬───────────────────┬────────────┘
-            ▼                              ▼                   ▼
-   NVIDIA NIM (httpx pool)     Redis: breakers, threshold,   PostgreSQL:
-   integrate.api.nvidia.com     chaos rules (Lua, atomic)     inference_requests
+## 1. Project introduction
+
+Most LLM applications pick one model and send it everything. When that model is a frontier model,
+a one-line factual lookup costs the same per token as a system-design question. Swapping in a
+small model for everything saves money, but the hard questions get worse answers, and nobody
+measures by how much.
+
+This gateway makes that choice per request and keeps checking it:
+
+1. A local classifier scores each request's complexity (0–1) in about a millisecond.
+2. Below the threshold the request goes to a **fast** model, otherwise to a **frontier** model.
+   Unhealthy models are skipped and failures fall through to other tiers.
+3. A sample of fast-model answers is graded asynchronously by the frontier model
+   (**Shadow-Eval**), so users never wait for it.
+4. An **adaptive controller** lowers the threshold when judged quality drops (more traffic to
+   frontier) and raises it when quality is comfortably above target (more traffic to fast).
+
+The goal is **minimum net inference cost** (inference + evaluation) **at acceptable, measured
+quality and reliability**.
+
+## 2. Key features
+
+- **Complexity-based routing:** a transparent 6-feature heuristic behind a swappable protocol.
+- **Multi-model NVIDIA NIM integration:** fast, balanced, frontier and backup tiers, configured in
+  `providers.yaml`.
+- **OpenAI-compatible API:** `/v1/chat/completions` (streaming and non-streaming) and `/v1/models`.
+  Any OpenAI SDK works by changing `base_url`.
+- **Redis-backed circuit breakers:** a per-model CLOSED/OPEN/HALF_OPEN state machine in atomic Lua.
+- **Automatic failover:** bounded, jittered retries and tier fallback chains. Never switches models
+  mid-stream.
+- **Asynchronous Shadow-Eval:** Redis Streams queue, frontier judge with a strict JSON rubric,
+  retries and a dead-letter queue.
+- **Quality-driven adaptive routing:** step controller with hysteresis, cooldown and a
+  lock + compare-and-set update.
+- **Real-time dashboard:** Next.js control room fed by Server-Sent Events.
+- **Chaos engineering:** inject 429, 503 or timeouts per model through the real failure path.
+- **Cost and quality analytics:** net cost including judge cost, savings versus an all-frontier
+  baseline, judge-score trends.
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+    C["Client<br/>(OpenAI SDK)"] --> G["Gateway<br/>FastAPI"]
+    G --> CR["Complexity router<br/>score vs threshold"]
+    CR -->|"simple"| F["Fast model"]
+    CR -->|"complex"| FR["Frontier model"]
+    F --> RESP["Response to client"]
+    FR --> RESP
+    CR -. "breaker OPEN / failure" .-> BK["Balanced → Backup<br/>fallback chain"]
+    BK --> RESP
+
+    RESP -->|"sampled Fast answers<br/>(after the response)"| S["Shadow sampling"]
+    S --> Q[("Redis Stream<br/>eval queue")]
+    Q --> J["Frontier judge<br/>(worker)"]
+    J --> PG[("PostgreSQL<br/>evaluations")]
+    PG --> AC["Adaptive controller"]
+    AC --> TH[("Redis threshold")]
+    TH --> CR
+
+    G -. events .-> EV[("Redis events stream")]
+    J -. events .-> EV
+    EV --> SSE["SSE endpoint"] --> D["Next.js dashboard"]
 ```
 
-| Concern | Where | Notes |
-|---|---|---|
-| OpenAI API | `gateway/app/api/chat.py`, `schemas/openai.py` | streaming + non-streaming, `/v1/models` |
-| Complexity | `core/complexity.py` | 6 weighted features, configurable `ComplexityWeights`, swappable `ComplexityClassifier` protocol |
-| Routing | `core/router.py` | pure function → `RoutingDecision`; deterministic |
-| Failover | `core/fallback.py` | each provider at most once, bounded attempts, no switch after first stream chunk |
-| Providers | `providers/` (`providers.yaml`) | config-driven registry, error normalisation |
-| Circuit breaker | `resilience/circuit_breaker.py` | Lua scripts; per-model CLOSED/OPEN/HALF_OPEN; 60 s rolling window; p95 with sample count |
-| Chaos | `resilience/chaos.py`, `api/admin.py` | injected in the provider layer → real error pipeline |
-| Telemetry | `services/telemetry.py`, `db/models.py` | bounded async queue → batched inserts, explicit drop counters |
-| Health | `api/health.py`, `api/admin.py` | real Redis/Postgres/breaker state |
+Six detailed diagrams (system, request lifecycle, Shadow-Eval lifecycle, feedback loop, breaker
+state machine, deployment) are in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
-### Models
+| Concern | Where |
+|---|---|
+| OpenAI API | `gateway/app/api/chat.py`, `schemas/openai.py` |
+| Complexity classifier | `core/complexity.py` |
+| Router / failover | `core/router.py`, `core/fallback.py`, `resilience/retry.py` |
+| Providers | `providers/` (`providers.yaml`, `nvidia.py`, `registry.py`) |
+| Circuit breaker / chaos | `resilience/circuit_breaker.py`, `resilience/chaos.py` |
+| Telemetry / analytics | `services/telemetry.py`, `services/analytics.py`, `db/models.py` |
+| Shadow-Eval + controller | `shadow_eval/` (`sampler`, `dispatcher`, `queue`, `judge`, `rubric`, `worker`, `adaptation`) |
+| Events / SSE | `services/event_publisher.py`, `api/events.py` |
+| Worker process | `app/worker.py` |
+| Migrations | `gateway/migrations/` (Alembic) |
+| Dashboard | `dashboard/` |
 
-| Tier | Model ID | Sim. $ in / out per 1M |
-|---|---|---|
-| fast | `nvidia/nemotron-3.5-lightning-30b-a3b` | 0.15 / 0.45 |
-| balanced | `minimaxai/minimax-m3.1-flash` ¹ | 0.30 / 0.90 |
-| frontier | `nvidia/nemotron-3-ultra-550b-a55b` | 3.00 / 12.00 |
-| backup | `mistralai/mistral-large-4-1t-a52b` ¹ | `GATEWAY_BACKUP_*_PRICE` (default 0.60 / 0.60) |
+## 4. Technology stack
 
-¹ The spec's `deepseek-ai/deepseek-v4.1-flash` and `meta/llama-3.3-70b-instruct` return **HTTP 410
-(retired)** on NIM, so substitutes are configured. Override any tier with `GATEWAY_MODEL_FAST`,
-`_BALANCED`, `_FRONTIER`, `_BACKUP`. Re-check availability with `make nim-test`.
+| Technology | Why |
+|---|---|
+| **FastAPI + uvicorn** (Python 3.12+) | Async I/O for many concurrent upstream calls and streams. Pydantic validation. OpenAI-shaped schemas come easily |
+| **httpx** | One pooled async client for all NIM calls. Streaming support |
+| **NVIDIA NIM** | One OpenAI-compatible endpoint for small and very large open models, so tiers differ only by model ID |
+| **Redis** | Shared state every instance needs atomically: breakers (Lua), threshold (CAS), chaos rules (TTL), the eval queue (Streams + consumer groups), the events stream, rate limits |
+| **PostgreSQL + SQLAlchemy (async) + Alembic** | Durable telemetry, evaluations and threshold history for analytics. Versioned, additive migrations |
+| **Next.js (App Router) + TanStack Query + Recharts + Tailwind** | A server-side proxy keeps the admin token off the browser. Query invalidation is driven by one SSE connection instead of polling |
+| **Docker / Render / Vercel** | One image for the API and the worker. Managed Redis and Postgres. Native Next.js hosting |
 
-## Quick start
+## 5. Quick start
 
-Prerequisites: Python 3.12+, Docker (Desktop), an NVIDIA NIM API key (build.nvidia.com).
+Prerequisites: Python 3.12+, Docker, Node 20+, and an NVIDIA NIM API key from build.nvidia.com.
 
 ```bash
-cp gateway/.env.example .env           # then set NVIDIA_NIM_API_KEY (never commit it)
-make install                           # venv + pinned deps        (Windows: .\tasks.ps1 install)
-make docker-up                         # Redis :6379, Postgres :5433 (host port 5433 avoids a local 5432)
-make nim-test                          # validate each model: auth, endpoint, request, streaming, usage
-make dev                               # gateway on http://127.0.0.1:8000
+cp gateway/.env.example .env           # set NVIDIA_NIM_API_KEY (never commit it)
+make install                           # venv + pinned deps         (Windows: .\tasks.ps1 install)
+make docker-up                         # Redis :6379, Postgres :5433
+make nim-test                          # check every model: auth, request, streaming, usage
+make dev                               # gateway on http://127.0.0.1:8000 (development auto-creates tables;
+                                       #  production uses `alembic upgrade head`, see docs/DEPLOYMENT.md)
 ```
 
-On Windows PowerShell use `.\tasks.ps1 <target>` for every `make <target>`.
-
-Try it:
+Dashboard:
 
 ```bash
-curl -s -D - http://127.0.0.1:8000/v1/chat/completions -H 'content-type: application/json' \
-  -d '{"model":"auto","messages":[{"role":"user","content":"What is HTTP?"}],"max_tokens":400}'
+cd dashboard
+cp .env.example .env.local             # GATEWAY_URL, GATEWAY_ADMIN_TOKEN
+npm install && npm run dev             # http://localhost:3000
+```
+
+On Windows PowerShell, use `.\tasks.ps1 <target>` for every `make <target>`.
+
+Tests and checks:
+
+```bash
+make test        # 282 backend tests (real Redis + Postgres; REQUIRE_SERVICES=1 fails instead of skipping)
+make lint        # ruff check + format check (gateway, scripts, benchmarks)
+cd dashboard && npm run lint && npm run typecheck && npm test && npm run build
+python scripts/smoke_test.py --base-url http://127.0.0.1:8000 --admin-token $GATEWAY_ADMIN_TOKEN   # 20 end-to-end checks
+```
+
+Tests never call NVIDIA. They use respx mocks, scriptable fake providers, Redis DB 15 and the
+`gateway_test` database.
+
+## 6. Environment variables
+
+Everything is configured through the environment. **[`gateway/.env.example`](gateway/.env.example)**
+lists every variable, grouped (application, NVIDIA, Redis, PostgreSQL, request limits, routing,
+circuit breaker, retry, chaos, security, telemetry, Shadow-Eval, adaptive controller, events,
+dashboard). Precedence: process env > `gateway/.env` > repo-root `.env`.
+
+The essentials:
+
+| Variable | Purpose |
+|---|---|
+| `APP_ENV` | `production` enables strict startup checks: refuses to start without the secrets below, with localhost data stores, or with CORS `*` |
+| `NVIDIA_NIM_API_KEY`, `NVIDIA_NIM_BASE_URL` | Upstream credential and endpoint |
+| `REDIS_URL`, `DATABASE_URL` | Data stores (`postgres://…?sslmode=require` accepted) |
+| `GATEWAY_API_KEYS` | Comma-separated client keys for `/v1` (`Authorization: Bearer`) |
+| `GATEWAY_ADMIN_TOKEN` | Enables `/admin/*` (`X-Admin-Token`), at least 24 characters in production |
+| `GATEWAY_CHAOS_ENABLED` | Allows chaos injection (still needs the admin token) |
+| `ROUTING_THRESHOLD_INITIAL`, `ROUTING_QUALITY_TARGET`, `ROUTING_THRESHOLD_MIN/MAX` | Routing and adaptive controller |
+| `SHADOW_EVAL_ENABLED`, `SHADOW_EVAL_SAMPLE_RATE`, `SHADOW_EVAL_MAX_CONCURRENCY` | Shadow-Eval |
+| `REQUEST_TIMEOUT_SECONDS`, `MAX_REQUEST_BODY_BYTES`, `GATEWAY_RATE_LIMIT_PER_MIN` | Production limits |
+
+The dashboard's server-only settings are `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN` and
+`DASHBOARD_BASIC_AUTH` ([`dashboard/.env.example`](dashboard/.env.example)).
+
+## 7. API usage
+
+```bash
+curl -s -D - http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Explain what an API is."}],"max_tokens":400}'
 ```
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="unused-unless-GATEWAY_API_KEYS-set")
-r = client.chat.completions.with_raw_response.create(model="auto", messages=[{"role": "user", "content": "What is HTTP?"}])
-print(r.headers["x-gateway-tier"], r.parse().choices[0].message.content)
+
+client = OpenAI(api_key="<gateway client key>", base_url="http://127.0.0.1:8000/v1")
+raw = client.chat.completions.with_raw_response.create(
+    model="auto", messages=[{"role": "user", "content": "Explain what an API is."}], max_tokens=400
+)
+print(raw.headers["x-gateway-tier"], raw.headers.get("x-gateway-cost-usd"))
+print(raw.parse().choices[0].message.content)
 ```
 
-> The NIM models are reasoning models: they spend tokens on `reasoning_content` first, so give
-> `max_tokens` headroom (≥ 300) or the visible `content` may be cut off.
+`model` is `"auto"` (routed) or any ID from `/v1/models` (served by that model only, unless
+`X-Gateway-Allow-Fallback: true`). The NIM models are reasoning models, so give `max_tokens`
+headroom (≥ 300) or the visible content may be cut off.
 
-### Response metadata
-
-| Header | Meaning |
+| Response header | Meaning |
 |---|---|
-| `X-Gateway-Model`, `X-Gateway-Tier` | model that actually served the request |
-| `X-Gateway-Complexity`, `X-Gateway-Threshold` | classifier score and the Redis threshold used |
-| `X-Gateway-Fallback`, `X-Gateway-Fallback-Reason` | whether/why another provider was used |
-| `X-Gateway-Savings-USD`, `X-Gateway-Cost-USD` | non-streaming only, from real usage; omitted if usage is unknown |
-| `X-Gateway-Overhead-Ms`, `-Classifier-Ms`, `-Routing-Ms` | measured gateway time |
-| `X-Gateway-Request-ID` | correlation ID (accepts a caller `X-Request-ID` UUID) |
+| `X-Gateway-Model`, `X-Gateway-Tier` | The model that actually served the request |
+| `X-Gateway-Complexity`, `X-Gateway-Threshold` | Classifier score and the threshold used |
+| `X-Gateway-Fallback`, `X-Gateway-Fallback-Reason` | Whether, and why, another model was used |
+| `X-Gateway-Cost-USD`, `X-Gateway-Savings-USD` | Non-streaming only: simulated cost and savings versus frontier for the same usage |
+| `X-Gateway-Overhead-Ms`, `-Classifier-Ms`, `-Routing-Ms` | Measured gateway time |
+| `X-Gateway-Request-ID` | Correlation ID |
 
-**Streaming:** final usage isn't known when headers are sent, so the gateway requests
-`stream_options.include_usage` upstream, relays chunks in order, emits an SSE comment
-`: gateway-usage {...}` (ignored by OpenAI SDKs) just before `data: [DONE]`, and persists usage and
-savings to telemetry. Usage chunks are forwarded only if the client asked for them. Failover is
-allowed until the first upstream event; after that a mid-stream failure ends the stream with an
-error event and `[DONE]` — it never silently switches providers.
+**Streaming:** the gateway asks NIM for usage, relays chunks in order and sends `: gateway-usage {...}`
+(an SSE comment that OpenAI SDKs ignore) before `data: [DONE]`. Failover is allowed until the first
+upstream event. After that, a failure ends the stream with an error event: it never switches models
+mid-answer.
 
-### Routing rules
-
-- `model: "auto"`: score < threshold → **fast** chain, otherwise **frontier** chain. Balanced is a
-  fallback tier only; Frontier is never a fallback for simple requests (that would multiply cost).
-- Explicit model: served by that model only. Send `X-Gateway-Allow-Fallback: true` (or set
-  `GATEWAY_EXPLICIT_FALLBACK=true`) to permit failover.
-- Threshold lives in Redis (`gateway:routing:threshold`), seeded from `GATEWAY_DEFAULT_THRESHOLD`
-  only if absent, read on every request: `PUT /admin/routing {"threshold": 0.4}` takes effect
-  immediately on all instances. Day 2's Shadow-Eval adjusts it via `ThresholdStore.set`.
-
-### Error handling
-
-| Upstream | Retry same provider | Failover | Counts toward breaker |
+| Upstream error | Retry same model | Failover | Counts toward breaker |
 |---|---|---|---|
 | 400 / 422 | no | no (returned as 400) | no |
-| 401 / 403 | no | no (one shared credential) → 502 | no |
-| 404 / 410 (model gone) | no | yes | yes |
-| 429 | no (failover is faster on a free tier) | yes | yes |
-| 5xx, timeout, network | yes, bounded, jittered | yes | yes |
+| 401 / 403 | no | no → 502 (shared credential) | no |
+| 404 / 410 (model retired) | no | yes | yes |
+| 429 | no (failing over is faster on a free tier) | yes | yes |
+| 5xx, timeout, network | yes, bounded and jittered | yes | yes |
 | malformed body / empty stream | no | yes | yes |
 
-All providers failing returns an OpenAI-style error (`503 all_providers_failed`, or `429
-all_providers_rate_limited`); no stack traces or credentials are ever returned or logged.
-
-## Admin & chaos
-
-Admin endpoints are disabled until `GATEWAY_ADMIN_TOKEN` is set; send it as `X-Admin-Token`.
-Chaos additionally needs `GATEWAY_CHAOS_ENABLED=true`.
+Admin, analytics, Shadow-Eval and SSE endpoints are in **[docs/API_REFERENCE.md](docs/API_REFERENCE.md)**.
+Quick chaos example (needs `GATEWAY_CHAOS_ENABLED=true`):
 
 ```bash
 T="X-Admin-Token: $GATEWAY_ADMIN_TOKEN"
 curl -X POST localhost:8000/admin/chaos -H "$T" -H 'content-type: application/json' \
   -d '{"model":"nvidia/nemotron-3.5-lightning-30b-a3b","failure_type":"429","enabled":true,"duration_seconds":60}'
-curl localhost:8000/admin/chaos -H "$T"
 curl -X DELETE localhost:8000/admin/chaos/nvidia/nemotron-3.5-lightning-30b-a3b -H "$T"
 ```
 
-Failure types: `429`, `503`, `timeout`. Rules are per model, stored in Redis with a TTL (auto-expire),
-and injected inside the provider call, so the request goes through the same retry → breaker →
-failover path as a real outage.
+Traffic and tooling: `python scripts/demo_traffic.py --requests 100 --rpm 30 --chaos --admin-token "$GATEWAY_ADMIN_TOKEN"`
+(token-bucket paced, ≤ 40 RPM), `make benchmark` (gateway-overhead micro-benchmarks), `make nim-test`
+(per-model availability).
 
-| Endpoint | Purpose |
-|---|---|
-| `GET /health` | liveness |
-| `GET /health/ready` | Redis + Postgres checks, telemetry queue counters (503 if not ready) |
-| `GET /health/providers` | per-model breaker state, error rate, p95 (+ `sample_count`, `p95_reliable`), chaos, threshold |
-| `GET /admin/providers` | the above + retries/timeouts/capabilities |
-| `GET /admin/circuit-breakers`, `POST /admin/circuit-breakers/{model}/reset` | breaker detail / reset |
-| `GET /admin/routing`, `PUT /admin/routing`, `POST /admin/routing/preview` | threshold, weights, dry-run routing |
-| `POST/GET /admin/chaos`, `DELETE /admin/chaos/{model}` | failure injection |
+## 8. Adaptive routing
 
-Demo traffic (paced well below NIM's ~40 RPM free tier):
-
-```bash
-python scripts/demo_traffic.py --requests 14 --rpm 20 --chaos --admin-token "$GATEWAY_ADMIN_TOKEN"
-```
-
-## Circuit breaker
-
-Per model, all transitions in Lua scripts (no GET-then-SET races across workers/instances):
-
-- `CLOSED → OPEN`: ≥ `GATEWAY_CIRCUIT_FAILURE_THRESHOLD` failures within the rolling
-  `GATEWAY_ERROR_WINDOW_SECONDS` window
-- `OPEN → HALF_OPEN`: first request after `GATEWAY_CIRCUIT_RECOVERY_SECONDS`
-- `HALF_OPEN`: at most `GATEWAY_CIRCUIT_HALF_OPEN_MAX_PROBES` concurrent single-shot probes;
-  success(es) → `CLOSED`, any failure → `OPEN`
-
-Keys: `gateway:circuit:{model}:state|failures|requests|latency|half_open_probes`, all with TTLs.
-p95 comes from the last `GATEWAY_LATENCY_SAMPLE_SIZE` latencies and is reported as `null` until
-`GATEWAY_P95_MIN_SAMPLES` exist (the sample count is always exposed).
-
-## Telemetry
-
-Table `inference_requests` (one row per request, success or failure): request id, timestamp,
-requested/selected model and tier, complexity, routing reason, fallback flag/reason, tokens,
-latency, TTFT, simulated costs, frontier baseline, savings, status, streaming, error type,
-gateway overhead, attempts. Indexed on timestamp, selected_model, selected_tier, success and
-(tier, timestamp). Writes go through a bounded in-memory queue and a background batch writer;
-queue overflow, DB errors and shutdown leftovers are logged and counted (`/health/ready`), never
-silent. Prompts are not stored; `TELEMETRY_STORE_PROMPT_SNIPPET=true` stores a 120-char sanitized
-snippet for development.
-
-## Testing & benchmarks
-
-```bash
-make test        # 133 tests; REQUIRE_SERVICES=1 makes Redis/Postgres tests fail (not skip) if down
-make lint        # ruff check + format check
-make benchmark   # timed: classifier, router, Redis breaker ops, in-process gateway overhead
-```
-
-Tests never call NVIDIA: they use a dummy key, a fake base URL mocked with respx, scriptable fake
-providers, Redis DB 15 and the `gateway_test` database. Coverage: classifier behaviour, routing
-policy, breaker transitions and concurrency (real Redis), failover (429/503/timeout/400, no
-duplicates, bounded attempts, mid-stream failure, client disconnect), the full HTTP API (headers,
-validation, auth, chaos, dynamic threshold, health, secret-free JSON logs) and Postgres persistence.
-
-## Configuration
-
-All settings are environment variables; see [`gateway/.env.example`](gateway/.env.example).
-Precedence: process env > `gateway/.env` > repo-root `.env`.
-
-## Known limitations (Day 1)
-
-- Schema is created with `create_all` at startup (no Alembic migrations yet).
-- The classifier is a transparent heuristic; it is behind a protocol so a learned model can replace it.
-- Telemetry is at-most-once: a crash loses whatever is still in the in-memory queue.
-- Breaker windows use each instance's wall clock (passed into Lua); instances should be NTP-synced.
-- `n > 1` is forwarded as-is; whether a NIM model honours it is model-dependent.
-- Streaming latency recorded in the breaker is whole-stream duration.
-
-## Day 2 — Shadow-Eval, adaptive routing, control room
+**Scoring** (`core/complexity.py`). Six features, each normalised to [0, 1]: prompt length
+(log-scaled), code signals, reasoning signals, structural complexity, mathematical complexity, and
+context depth.
 
 ```text
- request ─▶ InferenceService ─▶ response to client (no added latency)
-               │ after completion: sampled? (sha256(request_id) < rate, fast tier, success)
-               ▼
-   ShadowEvalDispatcher (bounded in-process queue, never awaited by the request path)
-               │ XADD (Lua: dedup + bounded)
-               ▼
-   Redis Stream gateway:shadow_eval:jobs ── group "shadow-eval" ── retry ZSET ── dead-letter stream
-               │ XREADGROUP / XAUTOCLAIM (crash recovery)
-               ▼
-   ShadowEvalWorker ×N ─▶ Judge (frontier model, temperature 0, JSON-only rubric)
-               │ persist row, then XACK
-               ▼
-   PostgreSQL shadow_evaluations ─▶ ThresholdController ─▶ Redis threshold (Lua CAS)
-                                                     └──▶ routing_threshold_history
-   Everything above ─▶ EventPublisher ─▶ Redis Stream gateway:events ─▶ GET /admin/events/stream (SSE)
-                                                                         └▶ dashboard (Next.js)
+score = α · weighted_mean(all features) + (1 − α) · noisy_or(code, reasoning, structure, math)
+noisy_or(x) = 1 − Π(1 − xᵢ)            α = 0.4
 ```
 
-### Shadow evaluation (`gateway/app/shadow_eval/`)
+Length and context only enter through the mean. A long but simple "summarise this" stays cheap,
+while a short but hard "prove √2 is irrational" is lifted by its strongest intent signal. Intent
+keywords are read from the instruction region of the latest user turn (the first 1200 and last 400
+characters), so a pasted document does not count as the user's intent.
 
-- **Sampling** is deterministic per request ID (`sampler.py`), default 10 % of successful
-  Fast-tier responses (`SHADOW_EVAL_SAMPLE_RATE`, `SHADOW_EVAL_TIERS`). Streaming responses are
-  buffered only when sampled and enqueued only after the stream completes cleanly; a client
-  disconnect or mid-stream error enqueues nothing.
-- **Queue** (`queue.py`): Redis Streams consumer group, at-least-once delivery. Enqueue is
-  deduplicated by request ID and bounded (`SHADOW_EVAL_QUEUE_MAX_SIZE`; overflow is counted, not
-  silently dropped). Failures retry with full-jitter backoff via a ZSET; after
-  `SHADOW_EVAL_MAX_ATTEMPTS` the job goes to a dead-letter stream and a `failed` row is stored.
-  Jobs are acknowledged only after the database commit.
-- **Judge** (`rubric.py`, `judge.py`): the prompt and candidate answer are fenced as untrusted data
-  with a random nonce and the judge is told not to follow instructions inside them. Output must be
-  a single JSON object (scores 1–5 for correctness, completeness, relevance, clarity, instruction
-  following; overall; reason; `needs_stronger_model`) validated by a strict pydantic model; one
-  bounded repair re-ask is made for malformed output. If the frontier breaker is OPEN the job is
-  deferred. The judge reads breaker state but never records into it, so evaluation load cannot
-  trip user traffic.
-- **Privacy:** payloads are truncated (`SHADOW_EVAL_MAX_*_CHARS`), live only in the Redis job, and
-  are persisted only with `SHADOW_EVAL_STORE_PAYLOADS=true`. Prompt/answer text never appears in
-  logs or events. Rows older than `SHADOW_EVAL_RETENTION_DAYS` are purged.
-- Runtime controls (enable, sample rate, pause) live in Redis and can be changed from the dashboard.
+**Routing** (`core/router.py`). For `model=auto`: `score < threshold` → fast chain
+(fast → balanced → backup), otherwise frontier chain (frontier → balanced → backup). Models whose
+breaker is OPEN are skipped. Frontier is never a fallback for simple requests, because that would
+multiply cost. The threshold is read from Redis on every request, so a change applies to every
+instance immediately.
 
-### Adaptive threshold (`shadow_eval/adaptation.py`)
-
-Rolling average of the last `ROUTING_QUALITY_WINDOW` completed Fast-tier evaluations vs
-`ROUTING_QUALITY_TARGET` (4.0):
+**Threshold controller** (`shadow_eval/adaptation.py`). It watches the rolling mean of the last
+`ROUTING_QUALITY_WINDOW` completed Fast-tier judge scores against `ROUTING_QUALITY_TARGET` (4.0):
 
 | Condition | Action |
 |---|---|
-| fewer than `ROUTING_MIN_EVALUATIONS` new evaluations, or within cooldown | hold |
-| average < target | lower by one step (two steps if the gap ≥ `ROUTING_LARGE_GAP`) → more traffic to Frontier |
-| average ≥ target + `ROUTING_INCREASE_MARGIN` | raise by one step → more traffic to Fast |
+| fewer than `ROUTING_MIN_EVALUATIONS` new evaluations, or inside the cooldown | hold |
+| mean < target | lower by one step (two if the gap ≥ `ROUTING_LARGE_GAP`) → more traffic to Frontier |
+| mean ≥ target + `ROUTING_INCREASE_MARGIN` | raise by one step → more traffic to Fast |
 | otherwise | hold (hysteresis band) |
 
-The result is clamped to [`ROUTING_THRESHOLD_MIN`, `ROUTING_THRESHOLD_MAX`]. A Redis lock plus a
-Lua compare-and-set make concurrent workers produce at most one adjustment per window. Manual mode
-(`PATCH /admin/routing/threshold`) always wins until `POST /admin/routing/adaptive-mode` re-enables
-the controller. Every change is written to `routing_threshold_history`. Breaker health still
-filters candidates, so the threshold never routes to an unhealthy model. The policy sits behind an
-`AdaptationPolicy` protocol so it can be replaced.
+Results are clamped to [`ROUTING_THRESHOLD_MIN`, `ROUTING_THRESHOLD_MAX`]. A Redis lock plus a Lua
+compare-and-set give at most one adjustment per decision across workers. Every change is written
+to `routing_threshold_history`. Manual mode (`PATCH /admin/routing/threshold`) pins the threshold
+until `POST /admin/routing/adaptive-mode` resumes the controller.
 
-### Live events
+## 9. Shadow-Eval
 
-`GET /admin/events/stream` (admin token) is Server-Sent Events backed by the capped Redis Stream
-`gateway:events`: `inference_started`, `routing_decision`, `inference_completed`,
-`fallback_triggered`, `circuit_breaker_opened/closed`, `provider_health_changed`, `chaos_injected`,
-`shadow_eval_queued/completed`, `threshold_adjusted`. Events carry whitelisted scalar fields only.
-Reconnects resume from `Last-Event-ID` (or `?last_event_id=`); heartbeats every 15 s; at most
-`EVENTS_MAX_CONNECTIONS` streams. Publishing is non-blocking and never slows a request.
+- **Sampling** (`sampler.py`): deterministic by request ID (`sha256(request_id) < rate`), default 10 %
+  of successful Fast-tier answers with non-empty content. Streamed answers are buffered only when
+  sampled and enqueued only after a clean finish.
+- **Queue** (`queue.py`): Redis Streams consumer group, at-least-once delivery, enqueue deduplicated
+  by request ID and bounded. Retries use full-jitter backoff. After `SHADOW_EVAL_MAX_ATTEMPTS` a job
+  goes to a dead-letter stream and a `failed` row. Jobs are acknowledged only after the database
+  commit. Crashed consumers' jobs are reclaimed with `XAUTOCLAIM`.
+- **Judge** (`rubric.py`, `judge.py`): the frontier model at temperature 0. The prompt and answer are
+  fenced as untrusted data with a random nonce. The judge returns JSON only: **correctness,
+  completeness, relevance, clarity, instruction following** (1–5 each), an overall score, a reason
+  and `needs_stronger_model`. A strict pydantic model validates it, with one repair re-ask. The
+  judge defers while the frontier breaker is OPEN and never records into it.
+- **Worker** (`worker.py`, `app/worker.py`): runs in-process for development, or as a separate
+  process in production with Redis heartbeats.
+- **Privacy:** text lives only in the Redis job (truncated). It is stored only with
+  `SHADOW_EVAL_STORE_PAYLOADS=true`. Logs and events never contain prompt or answer text.
 
-### Admin API additions
+## 10. Cost model
 
-| Endpoint | Purpose |
+| Tier | Model ID | Simulated $ / 1M in · out |
+|---|---|---|
+| fast | `nvidia/nemotron-3.5-lightning-30b-a3b` | 0.15 · 0.45 |
+| balanced | `minimaxai/minimax-m3.1-flash` ¹ | 0.30 · 0.90 |
+| frontier | `nvidia/nemotron-3-ultra-550b-a55b` | 3.00 · 12.00 |
+| backup | `mistralai/mistral-large-4-1t-a52b` ¹ | `GATEWAY_BACKUP_*_PRICE` (default 0.60 · 0.60) |
+
+¹ The brief's `deepseek-ai/deepseek-v4.1-flash` and `meta/llama-3.3-70b-instruct` return HTTP 410
+(retired) on NIM, so these substitutes are configured. Override any tier with
+`GATEWAY_MODEL_<TIER>`.
+
+```text
+request cost          = prompt_tokens × input_price + completion_tokens × output_price   (provider-reported usage only)
+frontier baseline     = the same tokens at frontier prices
+Net Cost              = Σ inference cost + Σ Shadow-Eval judge cost
+Net Savings           = All-Frontier baseline cost − Net Cost
+Savings %             = Net Savings / All-Frontier baseline cost × 100
+```
+
+If a provider does not report usage, every cost field is `null`: usage is never estimated. The
+dashboard and `/admin/analytics/costs` report coverage, so partial data is visible. The benchmark
+compares against a **measured** all-frontier run. The per-request headers use the same-usage
+baseline. See [§12](#12-benchmark-results) for why the two differ.
+
+## 11. Dashboard
+
+Next.js control room (`dashboard/`). Pages: **Overview** (cost, net savings, tier distribution,
+latency, live request stream), **Requests** (filterable history), **Providers** (breaker state,
+error rate, p95, chaos), **Evaluations** (judge scores, dimensions, reasons, queue health),
+**Routing** (threshold history, controller explanation, manual override) and **Settings & chaos**
+(sampling controls, failure injection).
+
+One shared `EventSource` drives TanStack Query invalidation, so there is no polling. When the
+backend is unreachable, panels show explicit unavailable states, never placeholder numbers. The
+browser never sees the admin token: the dashboard's own `/api/gateway/*` route forwards only
+`admin/*` and `health/*` to `GATEWAY_URL` and adds `X-Admin-Token` server-side. The whole dashboard
+sits behind HTTP Basic auth in production.
+
+Screenshots: *pending. They will be captured from the public deployment (see
+[demo/SHOT_LIST.md](demo/SHOT_LIST.md)).*
+
+## 12. Benchmark results
+
+Run `20261205T083500Z`: 50 prompts × 1, local gateway, real NVIDIA NIM endpoints, `max_tokens` 1024.
+The full tables and charts are in **[docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)**, generated from
+the raw files in `benchmarks/results/20261205T083500Z/`. Costs use **simulated** prices.
+
+| Configuration | Model mix (fast / frontier) | Inference cost | Shadow-Eval cost | **Net cost** | Net savings vs A | p50 / p95 latency |
+|---|---|---|---|---|---|---|
+| A · All-Frontier | 0 / 50 | $0.3562 | – | **$0.3562** | – | 10.3 s / 23.3 s |
+| B · Static routing | 41 / 9 | $0.1218 | $0 | **$0.1218** | **65.8 %** | 6.3 s / 26.0 s |
+| C · Adaptive (50 % sampling) | 42 / 8 | $0.1038 | $0.1188 | **$0.2225** | **37.5 %** | 6.5 s / 27.2 s |
+
+All 150 requests returned HTTP 200, with no fallbacks. **But not every 200 is a usable answer:**
+the reasoning models spend completion tokens on hidden reasoning, so some answers hit the 1024-token cap
+or came back with **empty visible content**: A 4/50 empty (17 truncated), B 13/50 empty (26 truncated),
+C 14/50 empty (25 truncated). Most of the routed empties are hard prompts the fast model answered.
+
+What this shows:
+
+- **Routing cut measured cost by about two thirds, but part of that is unusable answers.** B paid
+  34 % of the measured all-frontier cost, while returning 13 empty answers versus A's 4. So 65.8 % is an
+  upper bound on *useful* savings at this token budget. A rerun with a larger `--max-tokens` and the
+  quality pass are needed to price quality properly. Median latency also fell, from 10.3 s to 6.3 s, because most prompts
+  went to the faster model. p95 did not improve: the slowest requests are frontier requests in every
+  configuration.
+- **Evaluation has a real price.** At the 50 % benchmark sample rate, 16 judge calls on the frontier
+  model cost $0.119, more than C's whole inference bill, so C's net savings fell to 37.5 %. Shadow-Eval
+  pays off only when its cost is small next to the traffic it watches. The production default
+  samples 10 %. Judge cost at that rate was not measured here, but this run shows why net cost
+  (not inference cost) is the number to watch.
+- **The loop reacted in both directions.** The first window of judged Fast answers averaged 5.0, so
+  the controller raised the threshold 0.55 → 0.60. The next window averaged 3.71, below the 4.0
+  target, so it lowered it back to 0.55. Judge-estimated quality of sampled Fast answers: mean 4.25/5
+  (n = 16), with 4 flagged `needs_stronger_model`.
+- **Not completed in this run:** the reliability scenarios and the common-subset quality comparison
+  of A vs B vs C. The local machine ran low on memory and the background run was stopped. Failover
+  under injected chaos was verified separately by the smoke test (503 on Fast → served by balanced,
+  [report](scripts/reports/smoke-20261205T082451Z.md)). To finish the run:
+  `python benchmarks/run_benchmarks.py --config reliability --run-dir benchmarks/results/20261205T083500Z`
+  (then `--config quality`, then `make_report.py`).
+
+## 13. Deployment
+
+Render (gateway web service, a separate Shadow-Eval worker, PostgreSQL, Key Value) plus Vercel
+(dashboard). The blueprint is [`deployment/render.yaml`](deployment/render.yaml), with steps in
+[`deployment/README.md`](deployment/README.md) and decisions, migrations and verification in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+| | URL |
 |---|---|
-| `GET /admin/analytics/{overview,costs,latency,requests}` | aggregates from Postgres (`?hours=`), paginated request history |
-| `GET /admin/providers/metrics` | live breaker window + historical per-model metrics |
-| `GET /admin/evaluations`, `/summary`, `/queue`, `/{request_id}` | evaluation history, KPIs, queue/worker stats |
-| `GET`/`PATCH /admin/shadow-eval/config` | runtime sampling controls |
-| `GET /admin/routing`, `GET /admin/routing/history` | threshold state, explanation, change log |
-| `PATCH /admin/routing/threshold`, `POST /admin/routing/adaptive-mode` | manual override / re-enable controller |
-| `GET /admin/events/stream` | SSE |
+| Gateway | *pending: not deployed yet (needs the owner's Render account)* |
+| Dashboard | *pending: not deployed yet (needs the owner's Vercel account)* |
 
-Mutating admin routes are rate limited per minute (`GATEWAY_ADMIN_RATE_LIMIT_PER_MIN`).
-Analytics endpoints return `503 analytics_unavailable` when Postgres is not configured.
+The production image, migrations, a separate worker container and the full 20-check smoke test
+were verified locally against real NVIDIA NIM endpoints
+([report](scripts/reports/smoke-20261205T082451Z.md)).
 
-### Dashboard (`dashboard/`)
+## 14. Limitations
 
-Next.js (App Router) + TypeScript + Tailwind + Recharts + TanStack Query. Pages: Overview (cost,
-tier distribution, latency, live requests), Requests, Providers, Evaluations, Routing,
-Settings & chaos. One shared `EventSource` invalidates affected queries instead of polling.
+- **Judge evaluation:** scores come from one LLM judge (the frontier model). It has its own biases
+  (verbosity, self-preference) and is not calibrated against human ratings. Treat it as an estimate.
+- **Heuristic classifier:** keyword and structure features misjudge some prompts. For example, a
+  short debugging question can score as complex while a long word problem scores as simple. The
+  feedback loop corrects the threshold, not individual misroutes.
+- **Controller:** a heuristic step controller with hysteresis, not a learned or statistically
+  tested policy. Small windows react to noise, and production defaults need about 20 evaluations
+  per decision.
+- **NIM rate limits:** trial endpoints allow about 40 requests/min per model. Under load,
+  fallbacks increase, and Shadow-Eval judge calls share the same quota.
+- **Simulated pricing:** every savings figure depends on the simulated relative prices.
+- **Streaming failover:** only before the first upstream event. A mid-stream failure ends the stream.
+- **Free-tier deployment:** sleeping web services drop SSE and stall the worker, and free Redis has
+  no persistence. The blueprint therefore uses paid instances.
+- **Dataset:** the benchmark uses 50 hand-written prompts, one repetition, on shared hosted
+  endpoints. Directionally useful, not statistically conclusive.
+- **Delivery semantics:** telemetry is at-most-once (in-memory queue). Evaluations are
+  at-least-once, so a crash between commit and ack can store a duplicate row.
 
-The browser never sees the admin token: all calls go to the dashboard's own
-`/api/gateway/*` route, which forwards only `admin/*` and `health/*` paths to `GATEWAY_URL` and adds
-`X-Admin-Token` server-side. State-changing calls must be same-origin; set
-`DASHBOARD_BASIC_AUTH=user:password` to protect the whole dashboard.
+## 15. Future work
 
-```bash
-cd dashboard
-cp .env.example .env.local      # set GATEWAY_URL and GATEWAY_ADMIN_TOKEN
-npm install
-npm run dev                     # http://localhost:3000
-npm run lint && npm run typecheck && npm test && npm run build
-```
-
-### Demo traffic
-
-```bash
-python scripts/demo_traffic.py --requests 100 --concurrency 2 --rpm 30 --mix 6:3:1
-python scripts/demo_traffic.py --duration 300 --chaos --admin-token "$GATEWAY_ADMIN_TOKEN"
-```
-
-A token bucket caps the rate (≤ 40 RPM) and a semaphore caps concurrency. The summary reports
-success rate, client-measured p50/p95/p99, tier distribution, fallbacks and the gateway's simulated
-cost (responses without provider usage are excluded, not estimated).
-
-### Known limitations (Day 2)
-
-- **Judge scores are an AI estimate, not ground truth.** The frontier model grading a smaller model
-  has its own biases (verbosity, self-preference) and is not human-verified.
-- **The controller is a heuristic** step controller with hysteresis; it is not a learned or
-  statistically tested policy, and a small window can react to noise.
-- Shadow-Eval costs frontier tokens: at 10 % sampling, roughly one judge call per ten Fast requests.
-- Delivery is at-least-once: a crash after the database commit but before `XACK` re-delivers the
-  job, which can store a second evaluation row for the same request (`request_id` is indexed, not
-  unique). Enqueue itself is deduplicated by request ID.
-- Events are best-effort: if the in-process publish queue is full, events are dropped and counted.
-- No Alembic migrations yet; new tables are created by `create_all`.
-- The dashboard is not included in `docker-compose`; run it with `npm`.
+- **Learned complexity classifier** trained on judge outcomes (which prompts did the fast model fail?).
+- **Multi-objective routing:** optimise cost, quality and latency jointly with per-tenant targets,
+  instead of using one threshold.
+- **Confidence-aware evaluation:** sample more where the judge is uncertain or the classifier sits
+  near the threshold, and use multiple judges.
+- **Context-sensitive model selection:** route by task type (code, math, extraction) as well as difficulty.
+- **Continuous calibration** of judge scores against periodic human review.
+- **GPU-aware scheduling and queue-aware routing:** use provider queue depth and latency to route
+  around congestion.
+- **Token-level cost prediction:** estimate output length before routing, so expensive generations
+  are priced in.

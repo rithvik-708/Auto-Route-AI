@@ -1,0 +1,352 @@
+{
+  "target": "http://127.0.0.1:8010",
+  "finished_at": "2026-12-05T08:24:51.949293+00:00",
+  "summary": {
+    "PASS": 20
+  },
+  "critical_failures": 0,
+  "verdict": "PASS",
+  "checks": [
+    {
+      "number": 1,
+      "name": "Public gateway health",
+      "critical": true,
+      "status": "PASS",
+      "detail": "",
+      "duration_ms": 57.7,
+      "data": {}
+    },
+    {
+      "number": 2,
+      "name": "Readiness endpoint",
+      "critical": true,
+      "status": "PASS",
+      "detail": "shadow-eval workers live: 1",
+      "duration_ms": 11.8,
+      "data": {
+        "shadow_eval_workers": {
+          "live": 1,
+          "concurrency": 2,
+          "in_process": true
+        }
+      }
+    },
+    {
+      "number": 3,
+      "name": "Redis connectivity",
+      "critical": true,
+      "status": "PASS",
+      "detail": "0.99 ms",
+      "duration_ms": 0.0,
+      "data": {}
+    },
+    {
+      "number": 4,
+      "name": "PostgreSQL connectivity",
+      "critical": true,
+      "status": "PASS",
+      "detail": "4.88 ms",
+      "duration_ms": 0.0,
+      "data": {}
+    },
+    {
+      "number": 5,
+      "name": "Provider availability",
+      "critical": true,
+      "status": "PASS",
+      "detail": "4/4 accepting; threshold 0.55",
+      "duration_ms": 12.1,
+      "data": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": "CLOSED",
+        "minimaxai/minimax-m3.1-flash": "CLOSED",
+        "nvidia/nemotron-3-ultra-550b-a55b": "CLOSED",
+        "mistralai/mistral-large-4-1t-a52b": "CLOSED"
+      }
+    },
+    {
+      "number": 6,
+      "name": "Simple request routing",
+      "critical": true,
+      "status": "PASS",
+      "detail": "fast / nvidia/nemotron-3.5-lightning-30b-a3b / complexity 0.0031",
+      "duration_ms": 1629.4,
+      "data": {
+        "tier": "fast",
+        "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "latency_ms": 1629
+      }
+    },
+    {
+      "number": 7,
+      "name": "Complex request routing",
+      "critical": false,
+      "status": "PASS",
+      "detail": "frontier / complexity 0.7659 / threshold 0.5500",
+      "duration_ms": 6965.0,
+      "data": {
+        "tier": "frontier",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "latency_ms": 6965
+      }
+    },
+    {
+      "number": 8,
+      "name": "Non-streaming inference",
+      "critical": true,
+      "status": "PASS",
+      "detail": "31 chars, finish_reason=stop",
+      "duration_ms": 0.0,
+      "data": {}
+    },
+    {
+      "number": 9,
+      "name": "Streaming inference",
+      "critical": true,
+      "status": "PASS",
+      "detail": "89 chunks, TTFT 1340 ms, usage reported: True",
+      "duration_ms": 1411.8,
+      "data": {
+        "chunks": 89,
+        "ttft_ms": 1340,
+        "usage": true,
+        "tier": "fast"
+      }
+    },
+    {
+      "number": 10,
+      "name": "Response metadata",
+      "critical": true,
+      "status": "PASS",
+      "detail": "cost $0.00007680 saved $0.00194220",
+      "duration_ms": 0.1,
+      "data": {
+        "x-gateway-request-id": "5f85de87-8302-4316-9899-854c962ccdd1",
+        "x-gateway-model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "x-gateway-tier": "fast",
+        "x-gateway-complexity": "0.0031",
+        "x-gateway-fallback": "false",
+        "x-gateway-cost-usd": "0.00007680",
+        "x-gateway-savings-usd": "0.00194220",
+        "x-gateway-overhead-ms": "6.18"
+      }
+    },
+    {
+      "number": 11,
+      "name": "Request telemetry persistence",
+      "critical": true,
+      "status": "PASS",
+      "detail": "row found: tier=fast cost=7.68e-05",
+      "duration_ms": 465.3,
+      "data": {}
+    },
+    {
+      "number": 12,
+      "name": "Shadow-Eval job creation",
+      "critical": false,
+      "status": "PASS",
+      "detail": "request 2f096b25 sampled at rate 1.0 (restored to 0.1)",
+      "duration_ms": 5131.8,
+      "data": {
+        "workers": true,
+        "request_id": "2f096b25-b990-4a6e-8fe5-e820482d442f"
+      }
+    },
+    {
+      "number": 13,
+      "name": "Evaluation completion (real judge)",
+      "critical": false,
+      "status": "PASS",
+      "detail": "score 5/5 by nvidia/nemotron-3-ultra-550b-a55b in 10095 ms",
+      "duration_ms": 10207.2,
+      "data": {
+        "status": "completed",
+        "overall_score": 5,
+        "judge_model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "evaluation_latency_ms": 10094.89,
+        "judge_cost": null
+      }
+    },
+    {
+      "number": 14,
+      "name": "Threshold update + adaptive state",
+      "critical": false,
+      "status": "PASS",
+      "detail": "manual update + restore OK; adaptive controller: 5/20 evals in window, last change default; history rows 2",
+      "duration_ms": 217.0,
+      "data": {
+        "adaptive_evaluations": 5,
+        "window": 50
+      }
+    },
+    {
+      "number": 15,
+      "name": "Circuit-breaker status",
+      "critical": true,
+      "status": "PASS",
+      "detail": "readable",
+      "duration_ms": 14.7,
+      "data": {
+        "breakers": [
+          {
+            "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "state": "CLOSED",
+            "effective_state": "CLOSED",
+            "accepting": true,
+            "request_count": 3,
+            "success_count": 3,
+            "error_count": 0,
+            "rate_limit_count": 0,
+            "server_error_count": 0,
+            "timeout_count": 0,
+            "other_error_count": 0,
+            "error_rate": 0.0,
+            "p95_latency_ms": 4753.7,
+            "p50_latency_ms": 2132.6,
+            "sample_count": 28,
+            "p95_reliable": true,
+            "half_open_inflight": 0,
+            "opened_at": 1796369336.6348789,
+            "last_failure_ts": 1796369336.6348789,
+            "last_transition": "HALF_OPEN->CLOSED",
+            "last_transition_ts": 1796411893.3810098,
+            "window_seconds": 60
+          },
+          {
+            "model": "minimaxai/minimax-m3.1-flash",
+            "state": "CLOSED",
+            "effective_state": "CLOSED",
+            "accepting": true,
+            "request_count": 0,
+            "success_count": 0,
+            "error_count": 0,
+            "rate_limit_count": 0,
+            "server_error_count": 0,
+            "timeout_count": 0,
+            "other_error_count": 0,
+            "error_rate": null,
+            "p95_latency_ms": null,
+            "p50_latency_ms": 11801.1,
+            "sample_count": 6,
+            "p95_reliable": false,
+            "half_open_inflight": 0,
+            "opened_at": null,
+            "last_failure_ts": 1796369336.72043,
+            "last_transition": null,
+            "last_transition_ts": null,
+            "window_seconds": 60
+          },
+          {
+            "model": "nvidia/nemotron-3-ultra-550b-a55b",
+            "state": "CLOSED",
+            "effective_state": "CLOSED",
+            "accepting": true,
+            "request_count": 1,
+            "success_count": 1,
+            "error_count": 0,
+            "rate_limit_count": 0,
+            "server_error_count": 0,
+            "timeout_count": 0,
+            "other_error_count": 0,
+            "error_rate": 0.0,
+            "p95_latency_ms": null,
+            "p50_latency_ms": 7807.4,
+            "sample_count": 10,
+            "p95_reliable": false,
+            "half_open_inflight": 0,
+            "opened_at": null,
+            "last_failure_ts": null,
+            "last_transition": null,
+            "last_transition_ts": null,
+            "window_seconds": 60
+          },
+          {
+            "model": "mistralai/mistral-large-4-1t-a52b",
+            "state": "CLOSED",
+            "effective_state": "CLOSED",
+            "accepting": true,
+            "request_count": 0,
+            "success_count": 0,
+            "error_count": 0,
+            "rate_limit_count": 0,
+            "server_error_count": 0,
+            "timeout_count": 0,
+            "other_error_count": 0,
+            "error_rate": null,
+            "p95_latency_ms": null,
+            "p50_latency_ms": 5202.7,
+            "sample_count": 2,
+            "p95_reliable": false,
+            "half_open_inflight": 0,
+            "opened_at": null,
+            "last_failure_ts": null,
+            "last_transition": null,
+            "last_transition_ts": null,
+            "window_seconds": 60
+          }
+        ]
+      }
+    },
+    {
+      "number": 16,
+      "name": "Chaos injection",
+      "critical": false,
+      "status": "PASS",
+      "detail": "503 injected on nvidia/nemotron-3.5-lightning-30b-a3b",
+      "duration_ms": 29.2,
+      "data": {}
+    },
+    {
+      "number": 17,
+      "name": "Actual fallback under chaos",
+      "critical": false,
+      "status": "PASS",
+      "detail": "nvidia/nemotron-3.5-lightning-30b-a3b -> minimaxai/minimax-m3.1-flash (nvidia/nemotron-3.5-lightning-30b-a3b: upstream_unavailable)",
+      "duration_ms": 4954.8,
+      "data": {
+        "status": 200,
+        "served_by": "minimaxai/minimax-m3.1-flash",
+        "fallback": "true",
+        "reason": "nvidia/nemotron-3.5-lightning-30b-a3b: upstream_unavailable"
+      }
+    },
+    {
+      "number": 18,
+      "name": "Dashboard analytics endpoints",
+      "critical": true,
+      "status": "PASS",
+      "detail": "11 endpoints OK; last hour net savings 28.6% (simulated prices)",
+      "duration_ms": 440.8,
+      "data": {
+        "actual_cost": 0.00541125,
+        "frontier_baseline_cost": 0.014658,
+        "shadow_eval_cost": 0.005055,
+        "net_cost": 0.01046625,
+        "net_savings_pct": 28.6
+      }
+    },
+    {
+      "number": 19,
+      "name": "SSE connection",
+      "critical": true,
+      "status": "PASS",
+      "detail": "events: inference_started, routing_decision, inference_completed",
+      "duration_ms": 1727.0,
+      "data": {}
+    },
+    {
+      "number": 20,
+      "name": "Graceful error handling",
+      "critical": true,
+      "status": "PASS",
+      "detail": "no_api_key=401, empty_messages=400, unknown_model=404, oversized_body=413, bad_admin_token=401",
+      "duration_ms": 55.1,
+      "data": {
+        "no_api_key": 401,
+        "empty_messages": 400,
+        "unknown_model": 404,
+        "oversized_body": 413,
+        "bad_admin_token": 401
+      }
+    }
+  ]
+}

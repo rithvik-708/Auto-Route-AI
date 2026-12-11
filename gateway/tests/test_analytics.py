@@ -294,6 +294,21 @@ async def test_evaluation_detail_hides_payloads_unless_allowed(
     assert await analytics.evaluation(uuid.uuid4(), include_text=False) is None
 
 
+async def test_evaluation_detail_reports_judge_cost(engine: AsyncEngine, analytics: AnalyticsService) -> None:
+    repo = PostgresEvaluationRepository(create_sessionmaker(engine))
+    priced = evaluation(4).model_copy(
+        update={"judge_input_tokens": 900, "judge_output_tokens": 100, "judge_cost": 0.0039}
+    )
+    unpriced = evaluation(4)
+    for rec in (priced, unpriced):
+        await repo.save_evaluation(rec)
+    a = await analytics.evaluation(uuid.UUID(priced.request_id), include_text=False)
+    b = await analytics.evaluation(uuid.UUID(unpriced.request_id), include_text=False)
+    assert a is not None and a["judge_cost"] == pytest.approx(0.0039)
+    assert a["judge_input_tokens"] == 900 and a["judge_output_tokens"] == 100
+    assert b is not None and b["judge_cost"] is None  # unknown usage stays unknown
+
+
 async def test_threshold_history_and_retention(engine: AsyncEngine, analytics: AnalyticsService) -> None:
     repo = PostgresEvaluationRepository(create_sessionmaker(engine))
     for prev, new in ((0.55, 0.45), (0.45, 0.5)):

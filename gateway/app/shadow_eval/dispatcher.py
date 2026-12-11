@@ -99,6 +99,9 @@ class ShadowEvalDispatcher:
             except (RedisError, OSError) as exc:
                 self.errors += 1
                 logger.warning("shadow_eval_dispatch_failed", extra={"error_type": type(exc).__name__})
+            except Exception as exc:
+                self.errors += 1
+                logger.error("shadow_eval_dispatch_error", extra={"error_type": type(exc).__name__})
             finally:
                 self._inbox.task_done()
 

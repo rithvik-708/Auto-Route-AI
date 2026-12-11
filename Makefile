@@ -22,7 +22,7 @@ test:
 	cd gateway && REQUIRE_SERVICES=1 ../$(BIN)/python -m pytest -q
 
 lint:
-	cd gateway && ../$(BIN)/python -m ruff check app tests ../scripts && ../$(BIN)/python -m ruff format --check app tests ../scripts
+	cd gateway && ../$(BIN)/python -m ruff check app tests ../scripts ../benchmarks && ../$(BIN)/python -m ruff format --check app tests ../scripts ../benchmarks
 
 docker-up:
 	docker compose up -d redis postgres
